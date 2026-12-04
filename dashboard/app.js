@@ -99,8 +99,24 @@
   const decide = (key, status) => post("/api/status", { key, status });
 
   // ---------- top
+  function financialWarnings() {
+    const h = state.data.health || {};
+    return [...new Set([...(h.warnings || []), ...((h.projection || {}).warnings || [])])];
+  }
+  function renderFinancialWarnings() {
+    let box = $("financial-warnings");
+    if (!box) {
+      box = el("div", { class: "bank-alert", attrs: { id: "financial-warnings", role: "status" } });
+      $("app").prepend(box);
+    }
+    const warnings = financialWarnings();
+    box.hidden = !warnings.length;
+    box.replaceChildren(el("strong", { text: "Check these limits before relying on the forecast:" }),
+      el("ul", {}, ...warnings.map(text => el("li", { text }))));
+  }
   function render() {
     const d = state.data;
+    renderFinancialWarnings();
     $("demo-banner").hidden = !d.demo;
     const n = d.transactions.length;
     $("subtitle").textContent = n
@@ -284,8 +300,7 @@
 
   function renderToday() {
     const h = state.data.health, acts = h.actions || [];
-    const uncertain = h.data_quality ? h.data_quality.status === "unknown" :
-      !!((h.warnings || []).length || (h.projection && h.projection.warnings || []).length);
+    const warnings = financialWarnings();
     const hr = new Date().getHours();
     const partOfDay = hr < 12 ? "morning" : hr < 18 ? "afternoon" : "evening";
     $("greet").textContent = h.first_name ? `Good ${partOfDay}, ${h.first_name}.` : `Good ${partOfDay}.`;   // "first_name" in config/profile.json is optional
@@ -293,13 +308,14 @@
     // a paycheck the bank already counts in the balance isn't the next one to wait for
     const counted = new Set(h.bills.events.filter(e => e.kind === "pay" && e.in_balance).map(e => e.date));
     const p = h.income.pay, nextPay = p && p.next_dates.find(d => !counted.has(d));
-    $("greet-sub").textContent = (now.length ? `${now.length} thing${now.length > 1 ? "s" : ""} to do now.` : "Nothing urgent right now.") +
+    $("greet-sub").textContent = (now.length ? `${now.length} thing${now.length > 1 ? "s" : ""} to do now.` :
+      warnings.length ? "Review the data warnings before relying on today's forecast." : "Nothing urgent right now.") +
       (counted.size ? " This week's paycheck is already in your balance." : "") +
       (nextPay ? ` Next paycheck ${weekday(nextPay)}: +${money(p.typical_cents)}.` : "");
     const list = $("actions"), TOP = 3;
     list.replaceChildren(...(now.length ? (state.todoAll ? now : now.slice(0, TOP)).map(a => actionCard(a))
-      : [el("div", { class: "action all-done" }, el("h3", { class: "act-title", text: uncertain
-        ? "Check your financial data before relying on today's figures." : "You're caught up on the urgent things." }))]));
+      : [el("div", { class: "action all-done" }, el("h3", { class: "act-title", text:
+        warnings.length ? "No confirmed urgent actions; some financial information is uncertain." : "You're caught up on the urgent things." }))]));
     if (now.length > TOP) list.append(el("button", { class: "btn more-todo", text: state.todoAll ? "Show fewer" : `Show ${now.length - TOP} more`,
       attrs: { type: "button" }, on: { click: () => { state.todoAll = !state.todoAll; renderToday(); } } }));
     for (const [key, title] of GROUPS) {

@@ -2,11 +2,11 @@
 import sqlite3
 import sys
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from finlib import actions, budget, db, forecast, health, recurring, report
+from finlib import actions, brief, budget, db, forecast, health, recurring, report
 
 
 TODAY = date(2026, 12, 3)
@@ -67,6 +67,44 @@ class EvidenceCoverage(unittest.TestCase):
         self.assertEqual(health.payoff(100000, 0, 10000), {"months": 10, "interest_cents": 0, "status": "ok"})
         self.assertEqual(health.payoff(100001, 0, 10000)["months"], 11)
 
+    def test_stale_account_does_not_backdate_fresh_account(self):
+        accounts = {"fresh": {"type": "bank"}, "stale": {"type": "bank"}}
+        rows = [txn(TODAY - timedelta(days=i), -1000, account) for account in accounts for i in range(1, 41)]
+        model = forecast.learn(rows, accounts, [], {}, None, TODAY)
+        balances = {"accounts": {"fresh": 1000, "stale": 1000}, "as_of": "2026-12-01",
+                    "as_of_by_account": {"fresh": "2026-12-03T08:00:00", "stale": "2026-12-01T08:00:00"}}
+        views = forecast.project(model, [], balances, accounts, TODAY)["views"]
+        self.assertEqual(views["fresh"]["days"][0]["expected_cents"], 100000)
+        self.assertEqual(views["stale"]["days"][0]["expected_cents"], 98000)
+        self.assertEqual(views["all"]["days"][0]["expected_cents"], 198000)
+        self.assertEqual(views["all"]["days"][1]["expected_cents"], 196000)
+
+    def test_pending_matching_uses_its_own_accounts_date(self):
+        events = [{"account_id": account, "date": "2026-12-06", "kind": "bill", "name": "Bill",
+                   "affects_cash": True, "amount_cents": -10000} for account in ("fresh", "stale")]
+        balances = {"accounts": {"fresh": 900, "stale": 900}, "posted": {"fresh": 1000, "stale": 1000},
+                    "as_of": "2026-12-01", "as_of_by_account": {"fresh": "2026-12-03", "stale": "2026-12-01"},
+                    "pending": [{"account_id": account, "amount_cents": -10000} for account in ("fresh", "stale")]}
+        health.mark_in_balance(events, balances)
+        self.assertTrue(events[0].get("in_balance"))
+        self.assertFalse(events[1].get("in_balance"))
+
+    def test_explicit_unknown_account_date_does_not_use_another_accounts_date(self):
+        event = {"account_id": "chk", "date": str(TODAY), "kind": "bill", "name": "Bill",
+                 "affects_cash": True, "amount_cents": -10000}
+        balances = {"accounts": {"chk": 900}, "posted": {"chk": 1000}, "as_of": str(TODAY),
+                    "as_of_by_account": {"chk": None}, "pending": [{"account_id": "chk", "amount_cents": -10000}]}
+        health.mark_in_balance([event], balances)
+        self.assertFalse(event.get("in_balance"))
+
+    def test_brief_surfaces_financial_warnings_without_other_batches(self):
+        h = health.compute([], [], list(ACCOUNTS.values()), [], {}, {}, TODAY)
+        h.update(balances={}, projection={"warnings": ["Short observed history."]}, warnings=["Income unconfirmed."])
+        text = brief.render({"health": h, "accounts": list(ACCOUNTS.values())}, {"connected": False}, [], None,
+                            TODAY, datetime(2026, 12, 3, 12))
+        self.assertIn("WARNING: Income unconfirmed.", text)
+        self.assertIn("WARNING: Short observed history.", text)
+
 
 class PayrollSchedules(unittest.TestCase):
     def test_old_large_employer_cannot_displace_current_employer(self):
@@ -126,10 +164,34 @@ class ManualMinimums(unittest.TestCase):
         reminder = next(a for a in acts if a["id"].startswith("minimum:"))
         self.assertEqual(reminder["due"], str(TODAY))
         self.assertIn("confirm", reminder["title"].lower())
-        paid = self.make("2026-12-02", minimum_paid_for="2026-12-02")[2]
+        acknowledged = self.make("2026-12-02", minimum_paid_for="2026-12-02")[2]
+        self.assertTrue(any(e.get("reserve_cents") for e in acknowledged["events"]))
+        self.assertEqual(acknowledged["events"][0]["payment_status"], "confirmed_pending_clear")
+        self.assertFalse(acknowledged["events"][0]["overdue"])
+        paid = self.make("2026-12-02", minimum_paid_for="2026-12-02", pay_from="chk",
+                         minimum_payment_cleared_for="2026-12-02", minimum_payment_cleared_at="2026-12-02")[2]
         self.assertFalse(any(e.get("reserve_cents") for e in paid["events"]))
         next_statement = self.make("2027-01-02", minimum_paid_for="2026-12-02")[2]
         self.assertTrue(any(e.get("reserve_cents") for e in next_statement["events"]))
+
+    def test_confirmation_does_not_free_cash_before_payment_clears(self):
+        card, balances, bills = self.make("2026-12-02", minimum_paid_for="2026-12-02", pay_from="chk",
+                                          minimum_payment_cleared_for="2026-12-02", minimum_payment_cleared_at="2026-12-03T10:00:00")
+        self.assertTrue(any(e.get("reserve_cents") for e in bills["events"]))
+        balances["as_of_by_account"] = {"chk": "2026-12-03T09:00:00"}
+        self.assertTrue(any(e.get("reserve_cents") for e in health.upcoming_bills([card], [], ACCOUNTS, balances, None, TODAY)["events"]))
+        balances["as_of_by_account"]["chk"] = "2026-12-03T11:00:00"
+        self.assertFalse(any(e.get("reserve_cents") for e in health.upcoming_bills([card], [], ACCOUNTS, balances, None, TODAY)["events"]))
+
+    def test_clearing_confirmation_needs_known_funding_account(self):
+        bills = self.make("2026-12-02", minimum_paid_for="2026-12-02", minimum_payment_cleared_for="2026-12-02",
+                          minimum_payment_cleared_at="2026-12-01")[2]
+        self.assertTrue(any(e.get("reserve_cents") for e in bills["events"]))
+
+    def test_old_clearing_metadata_does_not_release_newly_acknowledged_statement(self):
+        bills = self.make("2026-12-02", minimum_paid_for="2026-12-02", pay_from="chk",
+                          minimum_payment_cleared_for="2026-11-02", minimum_payment_cleared_at="2026-11-03")[2]
+        self.assertTrue(any(e.get("reserve_cents") for e in bills["events"]))
 
     def test_monthly_budget_covers_short_autopay(self):
         cards = [{"balance_cents": 100000, "autopay_cents": 1000, "minimum_cents": 5000}]

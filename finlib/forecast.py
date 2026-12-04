@@ -163,26 +163,30 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
     start_bal = {k: round(v * 100) for k, v in (balances.get("accounts") or {}).items() if accounts.get(k, {}).get("type") == "bank"}
     if not start_bal:
         return {"available": False, "warnings": model.get("warnings", [])}
-    as_of = _d(balances["as_of"]) if balances.get("as_of") else today
-    as_of = min(as_of, today)
-    stale = (today - as_of).days
+    warnings = list(model.get("warnings", []))
+    account_dates = balances.get("as_of_by_account") or {}
+    fallback_date = balances.get("as_of_time") or balances.get("as_of")
     views = {}
-    for acct in list(start_bal) + [ALL]:
+    for acct in start_bal:
         m = model["accounts"].get(acct)
         if not m:
             continue
+        stamp = account_dates.get(acct, fallback_date)
+        as_of = min(_d(str(stamp)[:10]), today) if stamp else today
+        if not stamp:
+            warnings.append(f"{acct}: balance timestamp is unknown; the projection cannot account for activity since that balance.")
+        stale = (today - as_of).days
         mine = [e for e in events if e.get("affects_cash") and not e.get("in_balance")   # in_balance: the bank already counts it
-                and (e["account_id"] in start_bal if acct == ALL else e["account_id"] == acct)
-                and not (acct == ALL and e["kind"] == "transfer" and e["name"].startswith("Your transfer"))]
+                and e["account_id"] == acct]
         sched: dict[str, int] = defaultdict(int)
         for e in mine:
             sched[e["date"]] += e["amount_cents"]
         reserves: dict[str, int] = defaultdict(int)
         for e in events:
-            if e.get("reserve_cents") and (acct == ALL or e.get("pay_from") == acct):
+            if e.get("reserve_cents") and e.get("pay_from") == acct:
                 reserves[e["date"]] += e["reserve_cents"]
         extra = _cautious_extra(m["daily"], m["by_weekday"], m.get("from", model["from"]), horizon + stale)
-        balance = sum(start_bal.values()) if acct == ALL else start_bal[acct]
+        balance = start_bal[acct]
         scheduled = spent = 0
         days = []
         for k in range(min(0, 1 - stale), horizon + 1):  # k = 0 is today; days since the balances were read count too
@@ -199,14 +203,47 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
                          "reserved_cents": reserves.get(d.isoformat(), 0),
                          "everyday_cents": m["by_weekday"][d.weekday()] if d > as_of else 0,
                          "expected_cents": expected, "low_cents": low})
-        views[acct] = {"start_cents": balance, "days": days, "summary": _summary(days, mine, today),
+        views[acct] = {"start_cents": balance, "as_of": as_of.isoformat() if stamp else None,
+                       "days": days, "summary": _summary(days, mine, today),
                        "per_day_cents": m["per_day_cents"], "inflow_per_day_cents": m["inflow_per_day_cents"],
                        "by_weekday": m["by_weekday"], "topups_cents": m["topups_cents"], "topups": m["topups"],
                        "other_in_cents": m["in_total_cents"], "other_in_weeks": m["in_weeks"], "miss_14_cents": m["miss_14_cents"],
                        "top": [{"name": k, "cents": v} for k, v in m["top"]]}
-    return {"available": True, "as_of": as_of.isoformat(), "learned_from": model["from"].isoformat(),
+    if not views:
+        return {"available": False, "warnings": warnings}
+    # Project each starting balance from its own observation date. Applying the oldest
+    # account's date to all balances would subtract past spending from fresh accounts too.
+    bank_views = list(views.values())
+    days = []
+    unallocated = defaultdict(int)
+    for e in events:
+        if e.get("reserve_cents") and e.get("pay_from") not in views:
+            unallocated[e["date"]] += e["reserve_cents"]
+    held_reserve = 0
+    for k in range(horizon + 1):
+        day = (today + timedelta(days=k)).isoformat()
+        held_reserve += unallocated[day]
+        rows = [v["days"][k] for v in bank_views]
+        combined = {key: sum(r.get(key, 0) for r in rows)
+                    for key in ("scheduled_cents", "reserved_cents", "everyday_cents", "expected_cents", "low_cents")}
+        combined["reserved_cents"] += unallocated[day]
+        combined["expected_cents"] -= held_reserve
+        combined["low_cents"] -= held_reserve
+        days.append({"date": day, **combined})
+    cash = [e for e in events if e.get("affects_cash") and not e.get("in_balance") and e["account_id"] in views]
+    m = model["accounts"][ALL]
+    views[ALL] = {"start_cents": sum(v["start_cents"] for v in bank_views), "days": days,
+                  "summary": _summary(days, cash, today),
+                  "per_day_cents": sum(v["per_day_cents"] for v in bank_views),
+                  "inflow_per_day_cents": sum(v["inflow_per_day_cents"] for v in bank_views),
+                  "by_weekday": [sum(v["by_weekday"][d] for v in bank_views) for d in range(7)],
+                  "topups_cents": m["topups_cents"], "topups": m["topups"], "other_in_cents": m["in_total_cents"],
+                  "other_in_weeks": m["in_weeks"], "miss_14_cents": m["miss_14_cents"],
+                  "top": [{"name": key, "cents": value} for key, value in m["top"]]}
+    stamps = [v["as_of"] for v in bank_views if v.get("as_of")]
+    return {"available": True, "as_of": min(stamps) if stamps else None, "learned_from": model["from"].isoformat(),
             "learned_to": model["to"].isoformat(), "weeks": model["days"] // 7, "horizon": horizon,
-            "observed_days": model["days"], "warnings": model.get("warnings", []),
+            "observed_days": model["days"], "warnings": warnings,
             "low_cents": LOW_CENTS, "views": views, "order": [ALL] + list(start_bal)}
 
 

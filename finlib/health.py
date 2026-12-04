@@ -9,7 +9,7 @@ from __future__ import annotations
 import calendar
 import json
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import median
 
@@ -164,7 +164,7 @@ def card_table(cards: list[dict], txns: list[dict], today: date) -> list[dict]:
         if c.get("past_due"):
             flags.append(("critical", "Past due"))
         minimum = round((c.get("minimum_due") or 0) * 100)
-        minimum_paid = bool(c.get("due_date") and c.get("minimum_paid_for") == c["due_date"])
+        minimum_confirmed = bool(c.get("due_date") and c.get("minimum_paid_for") == c["due_date"])
         auto = c.get("autopay_amount")
         if auto is not None and minimum and round(auto * 100) < minimum:
             flags.append(("critical", "Autopay is less than the minimum"))
@@ -184,7 +184,9 @@ def card_table(cards: list[dict], txns: list[dict], today: date) -> list[dict]:
             "interest_observations": len(recent), "interest_history_limited": len(recent) < 3,
             "interest_12m_cents": sum(-t["amount_cents"] for t in interest if _d(t["date"]) > today - timedelta(days=365)),
             "due_date": c.get("due_date"), "minimum_cents": minimum,
-            "minimum_paid": minimum_paid,
+            "minimum_paid": False, "minimum_confirmed": minimum_confirmed,
+            "minimum_payment_cleared_at": c.get("minimum_payment_cleared_at"),
+            "minimum_payment_cleared_for": c.get("minimum_payment_cleared_for"),
             "autopay_cents": None if auto is None else round(auto * 100), "autopay_date": c.get("autopay_date"),
             "pay_from": c.get("pay_from"), "autopay_note": c.get("autopay_note"), "as_of": c.get("as_of"),
             "flags": [{"level": l, "text": t} for l, t in flags],
@@ -233,9 +235,9 @@ def mark_in_balance(events: list[dict], balances: dict) -> None:
         paycheck that is due within two days.
     Needs balances["posted"] (bank sync writes it); balances typed in by hand say nothing about pending money."""
     posted = balances.get("posted") or {}
-    if not posted or not balances.get("as_of"):
+    if not posted:
         return
-    as_of = _d(balances["as_of"])
+    dates = balances.get("as_of_by_account") or {}
     available = balances.get("accounts") or {}
     rows: dict[str, list[dict]] = defaultdict(list)
     for r in balances.get("pending") or []:
@@ -243,6 +245,10 @@ def mark_in_balance(events: list[dict], balances: dict) -> None:
     unexplained = {a: round((available.get(a, v) - v) * 100) - sum(r["amount_cents"] for r in rows[a]) for a, v in posted.items()}
     for e in events:
         acct, amount = e["account_id"], e["amount_cents"]
+        stamp = dates.get(acct, balances.get("as_of_time") or balances.get("as_of"))
+        if not stamp:
+            continue
+        as_of = _d(str(stamp)[:10])
         ahead = (_d(e["date"]) - as_of).days
         if not e.get("affects_cash") or acct not in posted or not amount or not 0 <= ahead <= PENDING_DAYS:
             continue
@@ -255,6 +261,29 @@ def mark_in_balance(events: list[dict], balances: dict) -> None:
         elif e["kind"] == "pay" and ahead <= 2 and unexplained[acct] >= PAY_SHARE * amount:
             unexplained[acct] -= amount
             e["in_balance"], e["note"] = True, "Your bank already counts this deposit in your available balance"
+
+
+def _minimum_reflected_in_balance(card: dict, balances: dict) -> bool:
+    """A recorded payment does not free cash until its funding balance includes the clearing."""
+    if (not card.get("minimum_confirmed") or not card.get("pay_from") or not card.get("minimum_payment_cleared_at")
+            or card.get("minimum_payment_cleared_for") != card.get("due_date")):
+        return False
+    account = card["pay_from"]
+    if account not in (balances.get("accounts") or {}):
+        return False
+    stamp = (balances.get("as_of_by_account") or {}).get(account, balances.get("as_of_time") or balances.get("as_of"))
+    if not stamp:
+        return False
+    cleared = str(card["minimum_payment_cleared_at"])
+    stamp = str(stamp)
+    # A date-only snapshot could precede a payment later that day. Wait for the next
+    # day's balance unless both timestamps give an unambiguous ordering.
+    if len(stamp) <= 10 or len(cleared) <= 10:
+        return _d(stamp[:10]) > _d(cleared[:10])
+    observed, paid = datetime.fromisoformat(stamp), datetime.fromisoformat(cleared)
+    if (observed.tzinfo is None) != (paid.tzinfo is None):
+        return observed.date() > paid.date()
+    return observed >= paid
 
 
 def upcoming_bills(cards: list[dict], streams: list[dict], accounts: dict[str, dict], balances: dict,
@@ -270,6 +299,7 @@ def upcoming_bills(cards: list[dict], streams: list[dict], accounts: dict[str, d
                        "affects_cash": accounts.get(acct, {}).get("type") == "bank" and kind != "due", **extra})
 
     for c in cards:
+        c["minimum_paid"] = _minimum_reflected_in_balance(c, balances)
         auto = c.get("autopay_cents")
         if auto and c.get("autopay_date") and c.get("pay_from"):
             first = _d(c["autopay_date"])
@@ -281,11 +311,13 @@ def upcoming_bills(cards: list[dict], streams: list[dict], accounts: dict[str, d
             d = _d(c["due_date"])
             if d <= horizon:
                 short = minimum - (auto or 0)
-                add(max(d, today), f"{c['name']} minimum payment {'unconfirmed' if d < today else 'due'}", 0,
+                confirmed = c.get("minimum_confirmed")
+                state = "waiting for bank balance" if confirmed else "unconfirmed" if d < today else "due"
+                add(max(d, today), f"{c['name']} minimum payment {state}", 0,
                     c["account_id"], "due",
-                    f"Minimum ${minimum / 100:,.2f}, autopay sends ${(auto or 0) / 100:,.2f}; reserve ${short / 100:,.2f} until payment is confirmed",
+                    f"Minimum ${minimum / 100:,.2f}, autopay sends ${(auto or 0) / 100:,.2f}; reserve ${short / 100:,.2f} until the funding balance reflects the payment",
                     reserve_cents=short, pay_from=c.get("pay_from"), due_date=d.isoformat(),
-                    payment_status="unconfirmed", overdue=d < today)
+                    payment_status="confirmed_pending_clear" if confirmed else "unconfirmed", overdue=d < today and not confirmed)
         if any(f["text"] == "Past due" for f in c["flags"]):
             add(today, f"{c['name']} is past due", 0, c["account_id"], "due", "No payment scheduled")
 

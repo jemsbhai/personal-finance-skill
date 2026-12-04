@@ -168,13 +168,13 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
                 kind="payment", due=today, link=link_for(acct), order=20)
             continue
         auto, minimum = c.get("autopay_cents") or 0, c.get("minimum_cents") or 0
-        if c.get("due_date") and minimum and auto < minimum and not c.get("minimum_paid"):
+        if c.get("due_date") and minimum and auto < minimum and not c.get("minimum_confirmed"):
             due = _d(c["due_date"])
             if due < today:
                 add(f"minimum:{acct}:{due.isoformat()}", "now", "critical",
                     to(f"confirm your {label(acct)} minimum payment from {nice(due)}"),
                     f"The {money(minimum, True)} minimum deadline has passed, and payment is unconfirmed. "
-                    "Check the card's payment history. The uncovered amount stays reserved until you confirm it was paid; this is not proof that it is unpaid.",
+                    "Check the card's payment history. The uncovered amount stays reserved until the funding balance reflects payment; this is not proof that it is unpaid.",
                     kind="payment", due=today, link=link_for(acct), order=25)
             elif due <= today + timedelta(days=14):
                 add(f"minimum:{acct}:{due.isoformat()}", "now", "critical",
