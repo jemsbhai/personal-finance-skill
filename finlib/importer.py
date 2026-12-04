@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
 from . import db
 from .categorize import classify, load_user_rules, slug
-from .parsers import RawTxn, UnknownFormat, parse_file
+from .parsers import PAYMENT_WORDS, RawTxn, UnknownFormat, parse_file
 
 
 def load_accounts(config_path: str | Path) -> list[dict]:
@@ -34,17 +35,46 @@ def sync_accounts(conn, accounts: list[dict], inbox: Path) -> dict[str, dict]:
     return by_folder
 
 
-MATCH_DAYS = 4  # the same amount this many days apart, once from a CSV and once from bank sync, is one transaction
+MATCH_DAYS = 4  # maximum posting-date drift, only with supporting merchant evidence
 
 
-def take_match(pool: dict[int, list[date]], amount_cents: int, d: date) -> bool:
-    """If the pool holds a row with this amount within MATCH_DAYS of d, remove it and say so."""
+def take_match(pool: dict[int, list[dict]], amount_cents: int, d: date,
+               description: str, merchant_hint: str | None = None, account_type: str = "bank") -> dict | None:
+    """Consume one unambiguous cross-source match; an amount alone is not an identity."""
     candidates = pool.get(amount_cents) or []
-    hit = min(candidates, key=lambda c: abs((c - d).days), default=None)
-    if hit is not None and abs((hit - d).days) <= MATCH_DAYS:
-        candidates.remove(hit)
-        return True
-    return False
+    def merchant(text, hint):
+        return classify(text, amount_cents, "", "bank", merchant_hint=hint)[1]
+    key = merchant(description, merchant_hint)
+    exact = re.sub(r"\W+", "", description.casefold())
+    scored = []
+    for row in candidates:
+        distance = abs((date.fromisoformat(row["date"]) - d).days)
+        if distance > MATCH_DAYS:
+            continue
+        other = re.sub(r"\W+", "", row["description"].casefold())
+        other_key = merchant(row["description"], row.get("merchant_hint"))
+        # Broad category labels such as Transfer must never equate unrelated payees.
+        same_merchant = key == other_key and key not in {"unknown", "transfer", "card-payment"}
+        same_text = bool(exact) and exact == other
+        # Some feeds shorten a payee. Only accept that evidence on the same day.
+        shortened = distance == 0 and min(len(key), len(other_key)) >= 6 and (
+            key.startswith(other_key) or other_key.startswith(key))
+        interest = distance == 0 and "interest" in exact and "interest" in other
+        # A recognizable institution is stronger evidence than the generic Transfer key.
+        transfer = key == other_key == "transfer" and any(
+            word in exact and word in other for word in ("fidelity", "schwab", "vanguard", "robinhood"))
+        card_payment = (account_type == "credit" and amount_cents > 0 and distance == 0
+                        and PAYMENT_WORDS.search(description) and PAYMENT_WORDS.search(row["description"]))
+        if same_text or same_merchant or shortened or interest or transfer or card_payment:
+            scored.append(((0 if same_text else 1, distance), row))
+    if not scored:
+        return None
+    best = min(score for score, _ in scored)
+    matches = [row for score, row in scored if score == best]
+    if len(matches) != 1:
+        return None  # keep ambiguous transactions instead of silently deleting one
+    candidates.remove(matches[0])
+    return matches[0]
 
 
 def insert_transactions(conn, account_id: str, txns: list[RawTxn], source: str) -> int:
@@ -53,17 +83,29 @@ def insert_transactions(conn, account_id: str, txns: list[RawTxn], source: str) 
     Rows that bank sync (SimpleFIN) already brought in are skipped too."""
     seen: Counter = Counter()
     added = 0
-    synced: dict[int, list[date]] = defaultdict(list)
-    for r in conn.execute("SELECT date, amount_cents FROM transactions WHERE account_id = ? AND source_file LIKE 'simplefin:%'",
+    account_type = conn.execute("SELECT type FROM accounts WHERE id = ?", (account_id,)).fetchone()["type"]
+    synced: dict[int, list[dict]] = defaultdict(list)
+    for r in conn.execute("SELECT id, date, amount_cents, description, merchant_hint FROM transactions t "
+                          "WHERE account_id = ? AND source_file LIKE 'simplefin:%' "
+                          "AND NOT EXISTS (SELECT 1 FROM transaction_sources s WHERE s.transaction_id = t.id AND s.source_type = 'csv')",
                           (account_id,)):
-        synced[r["amount_cents"]].append(date.fromisoformat(r["date"]))
+        synced[r["amount_cents"]].append(dict(r))
     for t in txns:
         base = f"{account_id}|{t.date}|{t.amount_cents}|{' '.join(t.description.upper().split())}"
         seen[base] += 1
         uid = hashlib.sha1(f"{base}|{seen[base]}".encode()).hexdigest()
-        if conn.execute("SELECT 1 FROM transactions WHERE uid = ?", (uid,)).fetchone():
+        source_uid = "csv:" + uid
+        if conn.execute("SELECT 1 FROM transaction_sources WHERE source_uid = ?", (source_uid,)).fetchone():
             continue
-        if synced and take_match(synced, t.amount_cents, date.fromisoformat(t.date)):
+        old = conn.execute("SELECT id FROM transactions WHERE uid = ?", (uid,)).fetchone()
+        if old:
+            conn.execute("INSERT OR IGNORE INTO transaction_sources VALUES(?, ?, 'csv', ?)",
+                         (source_uid, old["id"], account_id))
+            continue
+        matched = take_match(synced, t.amount_cents, date.fromisoformat(t.date), t.description, t.merchant_hint, account_type)
+        if matched:
+            conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'csv', ?)",
+                         (source_uid, matched["id"], account_id))
             continue
         cur = conn.execute(
             "INSERT OR IGNORE INTO transactions(uid, account_id, date, description, merchant, merchant_key, "
@@ -73,6 +115,8 @@ def insert_transactions(conn, account_id: str, txns: list[RawTxn], source: str) 
              t.merchant_hint, t.hint_kind, source),
         )
         added += cur.rowcount
+        conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'csv', ?)",
+                     (source_uid, cur.lastrowid, account_id))
     return added
 
 
@@ -104,12 +148,14 @@ def import_inbox(conn, inbox: str | Path, accounts_config: str | Path, rules_pat
             if f.suffix.lower() != ".csv" or f.name.startswith("."):
                 continue
             rel = f"{folder}/{f.name}"
-            digest = hashlib.sha256(f.read_bytes()).hexdigest()
-            if conn.execute("SELECT 1 FROM imports WHERE file_hash = ?", (digest,)).fetchone():
+            old_digest = hashlib.sha256(f.read_bytes()).hexdigest()
+            digest = hashlib.sha256(f"{acct['id']}|{old_digest}".encode()).hexdigest()
+            if conn.execute("SELECT 1 FROM imports WHERE file_hash IN (?, ?) AND account_id = ?",
+                            (digest, old_digest, acct["id"])).fetchone():
                 report.append({"file": rel, "status": "already imported"})
                 continue
             try:
-                fmt, txns = parse_file(f, acct["type"])
+                fmt, txns = parse_file(f, acct["type"], amount_sign=acct.get("amount_sign"))
             except UnknownFormat as e:
                 report.append({"file": rel, "status": "error", "error": str(e)})
                 continue

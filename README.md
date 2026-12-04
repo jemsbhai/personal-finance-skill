@@ -87,11 +87,13 @@ After that:
 
 What a sync does:
 
-- Adds the transactions it does not already have. The same amount within 4 days in the same account counts as one transaction, so nothing is counted twice when you also import CSV files.
+- Adds transactions using the bank's account and transaction identifiers. CSV/feed overlap is matched only when the account, amount, date and merchant evidence agree; the match is remembered so a later charge cannot reuse it. Ambiguous matches are kept as separate rows for review rather than discarded.
 - Updates bank balances in `config/balances.json`, and the balance of each card that is listed in `config/cards.json`.
 - Shows any message SimpleFIN returns, such as a bank that needs you to sign in again on SimpleFIN's site.
 
 What it does not do: SimpleFIN has no interest rates, credit limits, due dates or minimum payments. You copy those from each card's website into `config/cards.json`.
+
+Only USD accounts are supported. Matching a non-USD account stops the sync with an explanation; choose **Don't import** for that account. Amounts are never silently converted to dollars.
 
 Where the connection is stored: `data/simplefin_access`. On macOS and Linux the file is restricted to its owner (mode 0600). On Windows its contents are encrypted with the current Windows user's DPAPI keys; older plaintext connections are upgraded when loaded. Moving a Windows connection to another account or computer may require connecting again. **Treat that file like a password.** Never share it, print it or commit it. Your account matches are in `config/simplefin_map.json`.
 
@@ -111,7 +113,11 @@ You can use the dashboard without SimpleFIN, or use both.
 
 Importing again is safe. A file that was already imported is skipped, and so is any row that is already in the database.
 
-The importer knows the CSV layouts of Capital One, Apple Card, Bank of America, Wells Fargo, PNC and Fidelity. Any other CSV works if it has a date column, a description column and either one amount column or separate debit and credit columns. If a file cannot be read, the import says so and shows its first lines.
+The importer knows the CSV layouts of Capital One, Apple Card, Bank of America, Wells Fargo, PNC and Fidelity. Other CSVs need a date column, a description column and either one amount column or separate debit and credit columns. Invalid transaction rows reject the whole file with row numbers and reasons; fix the export and import again. A rejected file is not marked already imported.
+
+For a generic credit-card CSV with one amount column, the program can infer the sign only from consistently signed, explicitly named card payments. Otherwise set `"amount_sign": 1` on that account in `config/accounts.json` if purchases are negative, or `"amount_sign": -1` if purchases are positive. This avoids turning a refund-only export into purchases. The setting also works for generic bank exports with reversed signs. Recognized formats and separate debit/credit columns keep their defined conventions.
+
+Correcting a bank-account match moves history with a recorded provider identity on the next sync, including older rows outside the fetch window. If a transaction also came from a CSV in the old account, that independent CSV row is retained. Existing mapping keys and fetched transactions are upgraded automatically when their provider identity is unambiguous; colliding legacy account IDs must be matched again. Rows imported by older versions outside the current bank fetch window have no recorded provider identity and cannot be reassigned automatically.
 
 With CSV files only, type your bank balances into `config/balances.json` and update them on the Settings page. Bank sync does this for you.
 
