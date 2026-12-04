@@ -53,6 +53,21 @@ async function run() {
     assert.equal(await limit.inputValue(), "250", "failed save must retain budget edits");
     assert.equal(await page.getByRole("button", { name: "Save limits", exact: true }).isEnabled(), true);
     await page.unroute("**/api/budget");
+
+    // A configuration failure during POST must invalidate old data, without losing the unsaved draft.
+    const invalidBudget = { status: 422, contentType: "application/json", body: JSON.stringify({
+      code: "invalid_config", error: "Configuration error: budget.json: synthetic invalid limit" }) };
+    await page.route("**/api/budget", route => route.fulfill(invalidBudget));
+    await page.route("**/api/data", route => route.fulfill(invalidBudget));
+    await page.getByRole("button", { name: "Save limits", exact: true }).click();
+    await page.locator("#load-error").waitFor();
+    assert.equal(await page.locator("#app").isVisible(), false, "POST configuration failure must hide stale financial data");
+    assert.match(await page.locator("#load-error").innerText(), /Configuration error: budget\.json/);
+    await page.unroute("**/api/budget");
+    await page.unroute("**/api/data");
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await page.locator("#app").waitFor();
+    assert.equal(await limit.inputValue(), "250", "configuration recovery must retain unsaved budget edits");
     await page.getByRole("button", { name: "Save limits", exact: true }).click();
     await page.waitForFunction(() => document.querySelector("#app").getAttribute("aria-busy") === "false");
 
