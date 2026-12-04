@@ -121,7 +121,10 @@ class RuntimeHTTP(unittest.TestCase):
 
 
 class CredentialStorage(unittest.TestCase):
-    ACCESS = "https://synthetic-user:synthetic-secret@bridge.simplefin.org/simplefin"
+    # Intentionally fake, local-only storage fixtures: .invalid cannot name a real bank feed.
+    # These tests never make network requests; production SimpleFIN host validation stays strict.
+    TEST_ACCESS_URL = "https://TEST_USER:TEST_PASSWORD_NOT_REAL@simplefin.invalid/simplefin"
+    TEST_REPLACEMENT_ACCESS_URL = "https://TEST_REPLACEMENT_USER:TEST_REPLACEMENT_PASSWORD_NOT_REAL@simplefin.invalid/simplefin"
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -130,32 +133,37 @@ class CredentialStorage(unittest.TestCase):
         self.path = simplefin.access_path(self.root)
 
     def test_round_trip_and_actual_platform_protection(self):
-        simplefin.save_access(self.root, self.ACCESS)
-        self.assertEqual(simplefin.load_access(self.root), self.ACCESS)
+        simplefin.save_access(self.root, self.TEST_ACCESS_URL)
+        self.assertEqual(simplefin.load_access(self.root), self.TEST_ACCESS_URL)
         if os.name == "nt":
             encrypted = self.path.read_bytes()
             self.assertTrue(encrypted.startswith(credentials.WINDOWS_PREFIX))
-            self.assertNotIn(b"synthetic-secret", encrypted)
-            self.assertEqual(credentials._dpapi(encrypted[len(credentials.WINDOWS_PREFIX):], decrypt=True).decode().strip(), self.ACCESS)
+            self.assertNotIn(b"TEST_PASSWORD_NOT_REAL", encrypted)
+            self.assertEqual(credentials._dpapi(encrypted[len(credentials.WINDOWS_PREFIX):], decrypt=True).decode().strip(), self.TEST_ACCESS_URL)
         else:
             self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
 
     def test_failed_atomic_replace_preserves_previous_connection(self):
-        simplefin.save_access(self.root, self.ACCESS)
+        simplefin.save_access(self.root, self.TEST_ACCESS_URL)
         before = self.path.read_bytes()
         with patch("finlib.credentials.os.replace", side_effect=OSError("synthetic failure")):
             with self.assertRaises(simplefin.SimpleFinError) as caught:
-                simplefin.save_access(self.root, "https://replacement:secret@bridge.simplefin.org/simplefin")
-        self.assertNotIn("replacement", str(caught.exception))
+                simplefin.save_access(self.root, self.TEST_REPLACEMENT_ACCESS_URL)
+        self.assertNotIn("TEST_REPLACEMENT", str(caught.exception))
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(list(self.root.glob(".connection-*.tmp")), [])
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI migration")
     def test_windows_upgrades_old_plaintext_connections(self):
-        self.path.write_text(self.ACCESS, encoding="utf-8")
-        self.assertEqual(simplefin.load_access(self.root), self.ACCESS)
+        self.path.write_text(self.TEST_ACCESS_URL, encoding="utf-8")
+        self.assertEqual(simplefin.load_access(self.root), self.TEST_ACCESS_URL)
         self.assertTrue(self.path.read_bytes().startswith(credentials.WINDOWS_PREFIX))
-        self.assertNotIn(b"synthetic-secret", self.path.read_bytes())
+        self.assertNotIn(b"TEST_PASSWORD_NOT_REAL", self.path.read_bytes())
+
+    def test_storage_fixture_is_not_an_allowed_simplefin_network_address(self):
+        for fixture in (self.TEST_ACCESS_URL, self.TEST_REPLACEMENT_ACCESS_URL):
+            with self.assertRaises(simplefin.SimpleFinError):
+                simplefin._checked(fixture)
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI error handling")
     def test_windows_corrupt_ciphertext_fails_without_secret_output(self):
