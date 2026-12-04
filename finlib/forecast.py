@@ -107,7 +107,7 @@ def learn(txns: list[dict], accounts: dict[str, dict], streams: list[dict], own_
         offset = (first - start).days
         stats[a] = _stats(out[a][offset:], inn[a][offset:], names[a], topups[a], first)
         active = any(t["account_id"] == a and today - timedelta(weeks=weeks) <= _d(t["date"]) <= today for t in txns)
-        if active and 0 < stats[a]["observed_days"] < weeks * 7:
+        if active and stats[a]["observed_days"] < weeks * 7:
             label = accounts[a].get("nickname") or accounts[a].get("name") or a
             warnings.append(f"{label}: only {stats[a]['observed_days']} days of observed history; missing earlier days are not treated as zero spending.")
     stats[ALL] = _stats(out[ALL], inn[ALL], names[ALL], topups[ALL], start)

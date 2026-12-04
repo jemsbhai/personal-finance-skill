@@ -80,6 +80,12 @@ class WarningReview(unittest.TestCase):
         self.assertTrue(result["warnings"][0].startswith("Checking: only 14 days"))
         self.assertEqual(result["accounts"]["chk"]["per_day_cents"], 10000)
 
+    def test_first_transaction_today_warns_about_missing_completed_history(self):
+        result = forecast.learn([txn(TODAY)], ACCOUNTS, [], {}, None, TODAY)
+        self.assertEqual(result["accounts"]["chk"]["observed_days"], 0)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertTrue(result["warnings"][0].startswith("Checking: only 0 days"))
+
     def test_brief_deduplicates_quality_health_and_projection_warnings(self):
         result = health.compute([], [], list(ACCOUNTS.values()), [], {}, {}, TODAY)
         result.update(balances={}, warnings=["Check history"], projection={"warnings": ["Check history", "Check rate"]},
