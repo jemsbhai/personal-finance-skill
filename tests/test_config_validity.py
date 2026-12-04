@@ -197,9 +197,15 @@ class ConfigurationValidity(unittest.TestCase):
 
     def test_timezone_aware_and_date_only_observations(self):
         accounts = [{"id": "bank", "type": "bank", "name": "Checking"}]
-        for stamp in ("2026-12-03T10:00:00-05:00", "2026-12-03"):
+        for stamp, now in (("2026-12-03T10:00:00-05:00", datetime.fromisoformat("2026-12-03T12:00:00-05:00")),
+                           ("2026-12-03T10:00:00-05:00", datetime.fromisoformat("2026-12-03T17:00:00+00:00")),
+                           ("2026-12-03", datetime(2026, 12, 3, 12))):
             self.assertEqual(config.balance_warnings({"accounts": {"bank": 10}, "as_of_time": stamp},
-                                                    accounts, datetime(2026, 12, 3, 12)), [])
+                                                    accounts, now), [])
+        # The same wall-clock hour in UTC is earlier than the offset observation.
+        warnings = config.balance_warnings({"accounts": {"bank": 10}, "as_of_time": "2026-12-03T10:00:00-05:00"},
+                                          accounts, datetime.fromisoformat("2026-12-03T12:00:00+00:00"))
+        self.assertTrue(any("future" in warning for warning in warnings))
 
 
 if __name__ == "__main__":
