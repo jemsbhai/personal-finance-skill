@@ -349,11 +349,13 @@ def parse_generic(rows):
 # ---------------------------------------------------------------- entry point
 
 PAYMENT_WORDS = re.compile(r"\b(PAYMENT|PYMT|PMT|AUTOPAY|AUTO PAY|THANK YOU)\b", re.I)
+CARD_REPAYMENT = re.compile(
+    r"^(?:(?:(?:ONLINE|MOBILE|AUTOMATIC|ACH) )?PAYMENT (?:RECEIVED|THANK YOU)|THANK YOU FOR YOUR PAYMENT)$", re.I)
 
 
 def card_sign_flipped(txns: list[RawTxn]) -> bool:
     """Infer a convention only from consistent, explicitly named card payments."""
-    payments = [t for t in txns if PAYMENT_WORDS.search(t.description) and t.amount_cents]
+    payments = [t for t in txns if CARD_REPAYMENT.fullmatch(" ".join(t.description.split())) and t.amount_cents]
     if payments:
         signs = {t.amount_cents > 0 for t in payments}
         if len(signs) == 1:

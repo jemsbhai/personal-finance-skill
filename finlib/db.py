@@ -57,6 +57,14 @@ CREATE TABLE IF NOT EXISTS transaction_sources (
 CREATE INDEX IF NOT EXISTS source_transaction ON transaction_sources(transaction_id);
 CREATE INDEX IF NOT EXISTS source_account ON transaction_sources(account_identity);
 
+-- Keep established reconciliation links after a bank account is remapped, so
+-- remapping it back can rejoin the original CSV row instead of duplicating it.
+CREATE TABLE IF NOT EXISTS source_matches (
+    bank_source_uid TEXT NOT NULL REFERENCES transaction_sources(source_uid) ON DELETE CASCADE,
+    csv_source_uid  TEXT NOT NULL REFERENCES transaction_sources(source_uid) ON DELETE CASCADE,
+    PRIMARY KEY(bank_source_uid, csv_source_uid)
+);
+
 -- Fixes made in the dashboard: one category per merchant.
 CREATE TABLE IF NOT EXISTS merchant_rules (
     merchant_key TEXT PRIMARY KEY,
@@ -100,6 +108,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("INSERT OR IGNORE INTO transaction_sources(source_uid, transaction_id, source_type, account_identity) "
                  "SELECT 'csv:' || uid, id, 'csv', account_id FROM transactions "
                  "WHERE source_file IS NULL OR source_file NOT LIKE 'simplefin:%'")
+    conn.execute("INSERT OR IGNORE INTO source_matches(bank_source_uid, csv_source_uid) "
+                 "SELECT bank.source_uid, csv.source_uid FROM transaction_sources bank "
+                 "JOIN transaction_sources csv ON csv.transaction_id = bank.transaction_id "
+                 "WHERE bank.source_type = 'simplefin' AND csv.source_type = 'csv'")
     conn.commit()
     return conn
 

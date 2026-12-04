@@ -106,6 +106,9 @@ def insert_transactions(conn, account_id: str, txns: list[RawTxn], source: str) 
         if matched:
             conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'csv', ?)",
                          (source_uid, matched["id"], account_id))
+            conn.execute("INSERT OR IGNORE INTO source_matches(bank_source_uid, csv_source_uid) "
+                         "SELECT source_uid, ? FROM transaction_sources WHERE transaction_id = ? AND source_type = 'simplefin'",
+                         (source_uid, matched["id"]))
             continue
         cur = conn.execute(
             "INSERT OR IGNORE INTO transactions(uid, account_id, date, description, merchant, merchant_key, "
