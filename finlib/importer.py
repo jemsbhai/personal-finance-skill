@@ -123,6 +123,34 @@ def insert_transactions(conn, account_id: str, txns: list[RawTxn], source: str) 
     return added
 
 
+def remember_corrected_csv_identity(conn, transaction_id: int) -> None:
+    """A provider correction also changes the fingerprint of a later CSV export.
+
+    Preserve the old CSV alias and add the current exact row identity. Occurrence
+    numbers still distinguish an additional identical row in that later export.
+    """
+    row = conn.execute("SELECT account_id, date, amount_cents, description FROM transactions WHERE id = ?",
+                       (transaction_id,)).fetchone()
+    if not row or not conn.execute("SELECT 1 FROM transaction_sources WHERE transaction_id = ? AND source_type = 'csv'",
+                                   (transaction_id,)).fetchone():
+        return
+    description = " ".join(row["description"].upper().split())
+    peers = [peer["id"] for peer in conn.execute("SELECT id, description FROM transactions "
+              "WHERE account_id = ? AND date = ? AND amount_cents = ? ORDER BY id",
+              (row["account_id"], row["date"], row["amount_cents"]))
+             if " ".join(peer["description"].upper().split()) == description]
+    occurrence = peers.index(transaction_id) + 1
+    base = f"{row['account_id']}|{row['date']}|{row['amount_cents']}|{description}"
+    source_uid = "csv:" + hashlib.sha1(f"{base}|{occurrence}".encode()).hexdigest()
+    conn.execute("INSERT OR IGNORE INTO transaction_sources VALUES(?, ?, 'csv', ?)",
+                 (source_uid, transaction_id, row["account_id"]))
+    owner = conn.execute("SELECT transaction_id FROM transaction_sources WHERE source_uid = ?", (source_uid,)).fetchone()
+    if owner["transaction_id"] == transaction_id:
+        conn.execute("INSERT OR IGNORE INTO source_matches(bank_source_uid, csv_source_uid) "
+                     "SELECT source_uid, ? FROM transaction_sources WHERE transaction_id = ? AND source_type = 'simplefin'",
+                     (source_uid, transaction_id))
+
+
 def recategorize(conn, rules_path: str | Path) -> None:
     """Re-run every rule over every transaction, so rule changes apply to old rows too."""
     rules = load_user_rules(rules_path)

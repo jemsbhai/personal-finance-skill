@@ -230,6 +230,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     current["as_of"] = oldest[:10] if oldest else None
                     current["source"] = "you"
                     current.setdefault("source_by_account", {}).update({k: {"source": "you"} for k in incoming})
+                    for account_id in incoming:
+                        current.get("remap_warnings", {}).pop(account_id, None)
                     current.pop("note", None)
                     # A manual edit invalidates bank metadata only for the edited account.
                     for stale in ("posted", "invested"):
