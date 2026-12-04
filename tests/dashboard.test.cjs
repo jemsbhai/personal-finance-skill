@@ -95,6 +95,22 @@ async function run() {
     await page.getByText("Synthetic missing card statement", { exact: false }).waitFor();
     assert.match(await page.locator("#avail-main").innerText(), /\$100\.00 reserved for unconfirmed card payments/);
     assert.doesNotMatch(await page.locator("#actions").innerText(), /You're caught up/);
+
+    // Exercise the optional global forecast banner contract without requiring that feature.
+    if (!await page.locator("#financial-warnings").count()) {
+      assert.match(await page.locator("#bank-alert").innerText(), /Synthetic missing card statement/);
+      await page.evaluate(() => {
+        window.financialWarnings = () => ["Synthetic missing card statement"];
+        const banner = document.createElement("div");
+        banner.id = "financial-warnings";
+        banner.textContent = "Synthetic missing card statement";
+        document.getElementById("app").prepend(banner);
+      });
+    }
+    await page.getByRole("tab", { name: "Budget", exact: true }).click();
+    await page.getByRole("tab", { name: "Today", exact: true }).click();
+    assert.equal(await page.getByText("Synthetic missing card statement", { exact: false }).count(), 1,
+      "a warning displayed in the global banner must not be repeated in the Today bank notice");
     assert.deepEqual(errors, [], "the dashboard must not throw browser exceptions");
     console.log("Browser regressions passed: drafts, focus, failed saves, configuration recovery, warnings, reserves.");
   } finally {

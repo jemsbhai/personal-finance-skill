@@ -383,7 +383,10 @@
       ...(!quality && state.data.health.projection && state.data.health.projection.warnings || [])];
     if (quality && quality.status === "unknown" && !warnings.length) warnings.push("Some financial data is missing or out of date.");
     if (hours != null && hours > 36) warnings.push(`Your bank balances are ${Math.round(hours / 24)} days old.`);
-    const messages = [...new Set([problem, ...warnings].filter(Boolean))];
+    // The optional global forecast banner already presents these warnings on every tab.
+    // Keep this notice focused on bank-connection details without requiring that banner.
+    const displayedWarnings = typeof financialWarnings === "function" ? new Set(financialWarnings()) : new Set();
+    const messages = [...new Set([problem, ...warnings.filter(warning => !displayedWarnings.has(warning))].filter(Boolean))];
     box.hidden = !messages.length;
     if (messages.length) box.replaceChildren(statusBadge("warning", "Check your data"), el("span", { text: " " + messages.join(" ") + " " }),
       el("button", { class: "linklike", text: "Open Settings", attrs: { type: "button" }, on: { click: () => setTab("settings") } }));
