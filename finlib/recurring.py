@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, timedelta
 from statistics import median, pstdev
+from urllib.parse import quote
 
 from .categorize import BILL_CATEGORIES, CATEGORY_GROUPS, SUBSCRIPTION_CATEGORIES
 
@@ -125,12 +126,13 @@ def detect(txns: list[dict]) -> list[dict]:
         d = _d(t["date"])
         if d > last_seen.get(t["account_id"], date.min):
             last_seen[t["account_id"]] = d
-    by_key: dict[str, list[dict]] = defaultdict(list)
+    by_key: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for t in spend:
-        by_key[t["merchant_key"]].append(t)
+        by_key[t["merchant_key"], t["account_id"]].append(t)
 
     streams = []
-    for key, items in by_key.items():
+    for (merchant_key, account_id), items in by_key.items():
+        key = f"{merchant_key}|account:{quote(account_id, safe='')}"
         items.sort(key=lambda t: t["date"])
         name = items[-1]["merchant"]
         category = items[-1]["category"]
@@ -149,7 +151,9 @@ def detect(txns: list[dict]) -> list[dict]:
             if not varies or (cad[0] in FLEXIBLE and len(items) >= 3
                               and (category in RECURRING_FRIENDLY or _steady_day(dates))):
                 if not varies or category in RECURRING_FRIENDLY or _variation(amounts) < 0.6:
-                    found.append(_stream(key, name, items, cad, varies, last_seen))
+                    stream = _stream(key, name, items, cad, varies, last_seen)
+                    stream["legacy_keys"] = [merchant_key, f"{merchant_key}|{stream['typical_cents']}"]
+                    found.append(stream)
 
         # 2. several fixed charges from one merchant
         if not found:
@@ -158,15 +162,23 @@ def detect(txns: list[dict]) -> list[dict]:
                 cd = cadence_of([_d(t["date"]) for t in cluster])
                 if cd and (friendly or cd[0] in ("Weekly", "Every 2 weeks", "Monthly")):
                     label = name if len(clusters) == 1 else f"{name} · ${-cluster[-1]['amount_cents'] / 100:,.2f}"
-                    found.append(_stream(f"{key}|{-cluster[-1]['amount_cents']}", label, cluster, cd, False, last_seen))
+                    amount = -cluster[-1]["amount_cents"]
+                    stream = _stream(f"{key}|{amount}", label, cluster, cd, False, last_seen)
+                    stream["legacy_keys"] = [f"{merchant_key}|{amount}"]
+                    found.append(stream)
 
         # 3. a subscription-type merchant seen once or twice: maybe yearly, maybe new
         if not found and category in RECURRING_FRIENDLY and category not in ("Rent",) and len(items) <= 2:
             s = _stream(key, name, items, ("Not sure yet", 365, 1 / 12), False, last_seen)
             s.update(possible=True, next_date=None, stopped=False)
+            s["legacy_keys"] = [merchant_key]
             found.append(s)
         streams.extend(found)
 
+    for s in streams:
+        s["on_two_accounts"] = not s["stopped"] and not s["possible"] and any(
+            other["merchant_key"] == s["merchant_key"] and other["accounts"] != s["accounts"]
+            and not other["stopped"] and not other["possible"] for other in streams)
     streams.sort(key=lambda s: (s["possible"], s["stopped"], -s["per_year_cents"]))
     return streams
 

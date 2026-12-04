@@ -39,10 +39,19 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
                 for r in conn.execute("SELECT stream_key, status, note FROM recurring_status")}
 
     streams = recurring.detect(txns)
+    legacy_counts = {}
     for s in streams:
-        saved = statuses.get(s["key"], {})
+        for key in s.get("legacy_keys", []):
+            legacy_counts[key] = legacy_counts.get(key, 0) + 1
+    for s in streams:
+        saved = statuses.get(s["key"])
+        if saved is None:
+            # An old merchant-wide choice is safe only when it maps to exactly one account stream.
+            saved = next((statuses[key] for key in s.get("legacy_keys", [])
+                          if legacy_counts[key] == 1 and key in statuses), {})
         s["status"] = saved.get("status", "review")
         s["note"] = saved.get("note", "")
+        statuses[s["key"]] = saved
     desc = {(t["merchant_key"], t["date"], -t["amount_cents"], t["account_id"]): t["description"].upper() for t in txns}
     for s in streams:
         texts = [desc.get((s["merchant_key"], c["date"], c["amount_cents"], c["account_id"]), "") for c in s["charges"][:6]]

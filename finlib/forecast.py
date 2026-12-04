@@ -77,8 +77,13 @@ def learn(txns: list[dict], accounts: dict[str, dict], streams: list[dict], own_
     bank = [a for a, row in accounts.items() if row.get("type") == "bank"]
     dates = [t["date"] for t in txns if t["account_id"] in bank]
     end = min(today - timedelta(days=1), _d(max(dates))) if dates else today - timedelta(days=1)
-    n = weeks * 7
-    start = end - timedelta(days=n - 1)
+    start = end - timedelta(days=weeks * 7 - 1)
+    observed = {a: min((_d(t["date"]) for t in txns if t["account_id"] == a and _d(t["date"]) <= end), default=None)
+                for a in bank}
+    known = [d for d in observed.values() if d is not None]
+    if known:
+        start = max(start, min(known))
+    n = (end - start).days + 1 if known else 0
     out = {a: [0] * n for a in bank + [ALL]}
     inn = {a: [0] * n for a in bank + [ALL]}
     names: dict[str, dict[str, int]] = {a: defaultdict(int) for a in bank + [ALL]}
@@ -95,8 +100,22 @@ def learn(txns: list[dict], accounts: dict[str, dict], streams: list[dict], own_
             else:
                 out[a][i] -= t["amount_cents"]
                 names[a][t["merchant"]] -= t["amount_cents"]
-    return {"from": start, "to": end, "days": n,
-            "accounts": {a: _stats(out[a], inn[a], names[a], topups[a], start) for a in bank + [ALL]}}
+    stats = {}
+    warnings = []
+    for a in bank:
+        first = max(start, observed[a]) if observed[a] is not None else end + timedelta(days=1)
+        offset = (first - start).days
+        stats[a] = _stats(out[a][offset:], inn[a][offset:], names[a], topups[a], first)
+        if stats[a]["observed_days"] < weeks * 7:
+            warnings.append(f"{a}: only {stats[a]['observed_days']} days of observed history; missing earlier days are not treated as zero spending.")
+    stats[ALL] = _stats(out[ALL], inn[ALL], names[ALL], topups[ALL], start)
+    # Accounts can have different start dates. Add their learned rates, not zeros for an account
+    # before its first observed transaction. Import coverage may be narrower than transaction history.
+    stats[ALL]["by_weekday"] = [sum(stats[a]["by_weekday"][d] for a in bank) for d in range(7)]
+    for field in ("per_day_cents", "inflow_per_day_cents"):
+        stats[ALL][field] = sum(stats[a][field] for a in bank)
+    return {"from": start, "to": end, "days": n, "warnings": warnings,
+            "coverage_basis": "observed transactions; gaps in imports cannot be verified", "accounts": stats}
 
 
 def _stats(out: list[int], inn: list[int], names: dict[str, int], topups: list[int], start: date) -> dict:
@@ -106,11 +125,12 @@ def _stats(out: list[int], inn: list[int], names: dict[str, int], topups: list[i
     by_weekday = []
     for wd in range(7):                                 # Monday = 0, like date.weekday()
         days = [capped[i] for i in range(n) if (start + timedelta(days=i)).weekday() == wd]
-        by_weekday.append(round(sum(days) / len(days)) if days else 0)
-    weeks_in = sorted(sum(inn[i:i + 7]) for i in range(0, n, 7))
+        by_weekday.append(round(sum(days) / len(days)) if days else round(sum(capped) / n) if n else 0)
+    weeks_in = sorted(sum(inn[i:i + 7]) for i in range(0, n - 6, 7))
     over = [abs(sum(out[i:i + 14]) - sum(by_weekday[(start + timedelta(days=j)).weekday()] for j in range(i, i + 14)))
             for i in range(max(0, n - 13))]
-    return {"daily": out, "by_weekday": by_weekday, "per_day_cents": round(sum(capped) / n) if n else 0,
+    return {"daily": out, "from": start, "observed_days": n, "by_weekday": by_weekday,
+            "per_day_cents": round(sum(capped) / n) if n else 0,
             # other deposits (Zelle, cash, refunds) count only as much as a middling week brings: nothing, if most weeks bring none
             "inflow_per_day_cents": round(_pct(weeks_in, 0.5) / 7),
             "in_weeks": sum(1 for w in weeks_in if w > 0), "weeks": len(weeks_in),
@@ -142,7 +162,7 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
     regular part of other deposits; 'low' is the cautious line with heavier spending and none."""
     start_bal = {k: round(v * 100) for k, v in (balances.get("accounts") or {}).items() if accounts.get(k, {}).get("type") == "bank"}
     if not start_bal:
-        return {"available": False}
+        return {"available": False, "warnings": model.get("warnings", [])}
     as_of = _d(balances["as_of"]) if balances.get("as_of") else today
     as_of = min(as_of, today)
     stale = (today - as_of).days
@@ -157,7 +177,11 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
         sched: dict[str, int] = defaultdict(int)
         for e in mine:
             sched[e["date"]] += e["amount_cents"]
-        extra = _cautious_extra(m["daily"], m["by_weekday"], model["from"], horizon + stale)
+        reserves: dict[str, int] = defaultdict(int)
+        for e in events:
+            if e.get("reserve_cents") and (acct == ALL or e.get("pay_from") == acct):
+                reserves[e["date"]] += e["reserve_cents"]
+        extra = _cautious_extra(m["daily"], m["by_weekday"], m.get("from", model["from"]), horizon + stale)
         balance = sum(start_bal.values()) if acct == ALL else start_bal[acct]
         scheduled = spent = 0
         days = []
@@ -167,11 +191,12 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
                 spent += m["by_weekday"][d.weekday()] - m["inflow_per_day_cents"]
             if k < 0:
                 continue
-            scheduled += sched.get(d.isoformat(), 0)
+            scheduled += sched.get(d.isoformat(), 0) - reserves.get(d.isoformat(), 0)
             elapsed = (d - as_of).days
             expected = balance + scheduled - spent
             low = balance + scheduled - (spent + m["inflow_per_day_cents"] * elapsed) - extra[elapsed]
             days.append({"date": d.isoformat(), "scheduled_cents": sched.get(d.isoformat(), 0),
+                         "reserved_cents": reserves.get(d.isoformat(), 0),
                          "everyday_cents": m["by_weekday"][d.weekday()] if d > as_of else 0,
                          "expected_cents": expected, "low_cents": low})
         views[acct] = {"start_cents": balance, "days": days, "summary": _summary(days, mine, today),
@@ -181,6 +206,7 @@ def project(model: dict, events: list[dict], balances: dict, accounts: dict[str,
                        "top": [{"name": k, "cents": v} for k, v in m["top"]]}
     return {"available": True, "as_of": as_of.isoformat(), "learned_from": model["from"].isoformat(),
             "learned_to": model["to"].isoformat(), "weeks": model["days"] // 7, "horizon": horizon,
+            "observed_days": model["days"], "warnings": model.get("warnings", []),
             "low_cents": LOW_CENTS, "views": views, "order": [ALL] + list(start_bal)}
 
 
@@ -220,6 +246,7 @@ def habits(model: dict) -> dict:
     weeks = [{"from": (start + timedelta(days=i)).isoformat(), "to": (start + timedelta(days=min(i + 6, n - 1))).isoformat(),
               "cents": sum(daily[i:i + 7])} for i in range(0, n, 7)]
     return {"from": start.isoformat(), "to": model["to"].isoformat(), "weeks_learned": n // 7,
+            "observed_days": n,
             "usual_cents": m["per_day_cents"],
             "recent_days": len(recent), "recent_cents": round(sum(recent) / len(recent)),
             "before_cents": round(sum(before) / len(before)) if before else None,
