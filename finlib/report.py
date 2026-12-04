@@ -15,19 +15,34 @@ STATUSES = ("review", "keep", "cancel", "canceled", "ignore")
 CARD_PAYMENT_DAYS = 5   # a payment made on a card's site reaches the bank within about this many days
 
 
-def still_coming(row: dict, since: str, txns: list[dict], accounts: dict[str, dict], today: date) -> bool:
-    """Has money you recorded as moved still to show in the bank balances?
+def transfer_sides(row: dict, balances: dict, txns: list[dict], accounts: dict[str, dict], today: date) -> tuple[bool, bool]:
+    """Which sides of a recorded move are still absent from their balance snapshots?
 
-    A move between your own bank accounts is instant, so it counts only until newer balances arrive (they
-    include it). A payment made on a card company's site is pulled from the bank a day or more later: it
-    counts until the bank account shows that amount going out, or a few days have passed."""
+    A newer bank balance includes that side of an instant transfer. Each account can have a different
+    snapshot; a transaction alone does not update an older snapshot. Card-site payments retain their
+    separate settlement rule because the bank can pull the cash after the payment is recorded."""
     info = row["info"]
     amount, day = info["amount_cents"], info["date"]
     if accounts.get(info["to"], {}).get("type") == "credit":
         taken = any(t["account_id"] == info["from"] and t["amount_cents"] == -amount and t["date"] >= day for t in txns)
-        return not taken and (today - date.fromisoformat(day)).days <= CARD_PAYMENT_DAYS
-    return row["updated_at"] >= since and not any(
-        t["account_id"] == info["to"] and t["amount_cents"] == amount and t["date"] >= day for t in txns)
+        return not taken and (today - date.fromisoformat(day)).days <= CARD_PAYMENT_DAYS, False
+    times = balances.get("as_of_by_account") or {}
+    fallback = balances.get("as_of_time") or balances.get("as_of")
+    recorded = datetime.fromisoformat(row["updated_at"]).astimezone()
+
+    def pending(account):
+        if not account:
+            return False
+        stamp = times.get(account) if account in times else fallback
+        # An explicit unknown timestamp must not borrow another account's newer observation.
+        return not stamp or datetime.fromisoformat(stamp).astimezone() <= recorded
+
+    return pending(info.get("from")), pending(info.get("to"))
+
+
+def still_coming(row: dict, since: str, txns: list[dict], accounts: dict[str, dict], today: date) -> bool:
+    """Compatibility for callers with a single legacy balance timestamp."""
+    return any(transfer_sides(row, {"as_of_time": since}, txns, accounts, today))
 
 
 def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
@@ -75,28 +90,39 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
     cfg = Path(config_dir) if config_dir else None
     money_health = None
     if cfg and not demo:
+        warnings = []
+
+        def settings(name, default):
+            return config.load_json(cfg / name, default, warnings=warnings)
+
         today = date.today()
         acct_rows = [dict(r) for r in conn.execute("SELECT id, name, type FROM accounts")]
         accounts_by_id = {a["id"]: a for a in acct_rows}
-        nick = {a["id"]: a["nickname"] for a in health.load_json(cfg / "accounts.json", {}).get("accounts", []) if a.get("nickname")}
+        tracked_accounts = settings("accounts.json", {}).get("accounts", [])
+        tracked_ids = {a["id"] for a in tracked_accounts}
+        nick = {a["id"]: a["nickname"] for a in tracked_accounts if a.get("nickname")}
         done = {r["id"]: dict(r) for r in conn.execute("SELECT id, status, until, data, updated_at FROM action_status")}
         for r in done.values():
             r["info"] = json.loads(r["data"]) if r["data"] else {}
-        balances = health.load_json(cfg / "balances.json", {})
-        profile = health.load_json(cfg / "profile.json", {})
-        cards_cfg = health.load_json(cfg / "cards.json", {}).get("cards", [])
+        balances = settings("balances.json", {})
+        profile = settings("profile.json", {})
+        cards_cfg = settings("cards.json", {}).get("cards", [])
         for card in cards_cfg:
             card.setdefault("name", accounts_by_id.get(card["account_id"], {}).get("name", card["account_id"]))
-        since = balances.get("as_of_time") or ((balances.get("as_of") or today.isoformat()) + "T00:00:00")
-        transfers = [{**r["info"], "from_name": nick.get(r["info"]["from"], r["info"]["from"]),
-                      "to_name": nick.get(r["info"]["to"], r["info"]["to"])}
-                     for r in done.values()
-                     if r["status"] == "done" and r["info"].get("type") == "transfer"
-                     and still_coming(r, since, txns, accounts_by_id, today)]
+        transfers = []
+        for row in done.values():
+            info = row["info"]
+            if row["status"] != "done" or info.get("type") != "transfer":
+                continue
+            pending_from, pending_to = transfer_sides(row, balances, txns, accounts_by_id, today)
+            if pending_from or pending_to:
+                transfers.append({**info, "id": row["id"], "pending_from": pending_from, "pending_to": pending_to,
+                                  "from_name": nick.get(info["from"], info["from"]),
+                                  "to_name": nick.get(info["to"], info["to"])})
         money_health = health.compute(
             txns, streams, acct_rows, cards_cfg, balances,
             profile, today, transfers=transfers)
-        own_last4 = {l4: a["id"] for a in health.load_json(cfg / "accounts.json", {}).get("accounts", []) for l4 in a.get("last4", [])}
+        own_last4 = {l4: a["id"] for a in tracked_accounts for l4 in a.get("last4", [])}
         money_health["projection"] = forecast.build(txns, streams, accounts_by_id, own_last4, money_health["bills"], balances,
                                                     (money_health["income"].get("pay") or {}).get("source"), today)
         money_health["bank"] = health.account_outlook(money_health["bills"], balances, accounts_by_id, money_health["projection"],
@@ -104,13 +130,13 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
         money_health["spend"] = budget.pay_periods(money_health["bills"], balances, accounts_by_id, money_health["projection"], today)
         money_health["budget"] = budget.monthly(txns, streams, money_health["cards"], accounts_by_id,
                                                 (money_health["income"].get("pay") or {}).get("per_month_cents", 0),
-                                                budget.load_limits(cfg), today)
-        money_health["quadrants"] = quadrants.build(txns, quadrants.load(cfg), today)
+                                                budget.load_limits(cfg, warnings=warnings), today)
+        money_health["quadrants"] = quadrants.build(txns, quadrants.load(cfg, warnings=warnings), today)
         first_name = str(profile.get("first_name") or "").strip()     # optional: without it nothing is addressed by name
         todo = actions.build(money_health, accounts_by_id, nick, balances, streams,
-                             health.load_json(cfg / "subscriptions_seen.json", {}), today,
+                             settings("subscriptions_seen.json", {}), today,
                              name=first_name, plan=profile.get("debt_plan"))
-        todo = actions.apply_changes(todo, health.load_json(cfg / "today.json", {}), first_name)
+        todo = actions.apply_changes(todo, settings("today.json", {}), first_name)
         todo = actions.drop_missing_links(todo, cfg.parent / "reports")   # reports/ sits beside config/
 
         def hidden_now(st):
@@ -128,13 +154,14 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
                                           for r in recent]
         money_health["nicknames"] = nick
         money_health["first_name"] = first_name
-        warnings = config.balance_warnings(balances, acct_rows, datetime.now())
-        warnings += list(balances.get("remap_warnings", {}).values())
+        money_health["tracked_accounts"] = tracked_accounts
+        warnings += config.balance_warnings(balances, tracked_accounts, datetime.now())
+        warnings += [message for ident, message in balances.get("remap_warnings", {}).items() if ident in tracked_ids]
         configured_cards = {c["account_id"] for c in cards_cfg}
         warnings += [f"{a['name']}: card settings are missing; debt and payment estimates are incomplete."
-                     for a in acct_rows if a["type"] == "credit" and a["id"] not in configured_cards]
+                     for a in tracked_accounts if a["type"] == "credit" and a["id"] not in configured_cards]
         warnings += [f"{c['name']}: card balance is unknown; debt totals are incomplete."
-                     for c in cards_cfg if c.get("balance") is None]
+                     for c in cards_cfg if c["account_id"] in tracked_ids and c.get("balance") is None]
         warnings += money_health.get("warnings", [])
         warnings += (money_health.get("projection") or {}).get("warnings", [])
         warnings = list(dict.fromkeys(warnings))

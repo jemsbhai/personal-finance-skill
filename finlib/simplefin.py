@@ -175,6 +175,9 @@ def _read_json(path: Path, default):
 
 def _write_json(path: Path, obj) -> None:
     path = Path(path)
+    if path.name in ("balances.json", "cards.json", "simplefin_map.json"):
+        from .config import with_saved_notes
+        obj = with_saved_notes(path, obj)
     os.makedirs(path.parent, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2) + "\n")

@@ -15,6 +15,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from .categorize import CATEGORY_GROUPS
+from .health import net_cash_events
 
 PERIODS = 3
 FILE = "budget.json"
@@ -42,10 +43,10 @@ def pay_periods(bills: dict, balances: dict, accounts: dict[str, dict], projecti
     'usual_cents' is what it usually adds up to over the same days.
 
     A paycheck the bank already counts in the balance is part of the first stretch's starting money, and money
-    moved between your own accounts is neither in nor out."""
+    moved between your own accounts cancels when both legs are still pending. A lone pending leg must
+    adjust the combined balance until that account's snapshot also includes the move."""
     held = sum(round(v * 100) for k, v in (balances.get("accounts") or {}).items() if accounts.get(k, {}).get("type") == "bank")
-    cash = [e for e in bills["events"] if e.get("affects_cash") and not e.get("in_balance")
-            and not (e["kind"] == "transfer" and e["name"].startswith("Your transfer"))]
+    cash = net_cash_events(bills["events"])
     obligations = [e for e in bills["events"] if e.get("reserve_cents")]
     start = today.isoformat()
     paydays = sorted({e["date"] for e in cash if e["kind"] == "pay" and e["date"] > start})
@@ -79,12 +80,12 @@ def pay_periods(bills: dict, balances: dict, accounts: dict[str, dict], projecti
 
 # ---------------------------------------------------------------- this month against your limits
 
-def load_limits(config_dir: Path | None) -> dict[str, int]:
+def load_limits(config_dir: Path | None, warnings: list[str] | None = None) -> dict[str, int]:
     """{category: cents a month}; a missing file means no limits, a damaged file is an error."""
     from .config import load_json
     if not config_dir:
         return {}
-    raw = load_json(Path(config_dir) / FILE, {}).get("limits") or {}
+    raw = load_json(Path(config_dir) / FILE, {}, warnings=warnings).get("limits") or {}
     return {str(k): round(float(v) * 100) for k, v in raw.items()
             if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= MAX_LIMIT}
 
@@ -94,7 +95,7 @@ def save_limits(config_dir: Path, changes: dict, known: set[str]) -> dict[str, f
     if not isinstance(changes, dict) or not changes:
         raise ValueError("no limits given")
     path = Path(config_dir) / FILE
-    from .config import load_json
+    from .config import load_json, with_saved_notes
     current = load_json(path, {})
     limits = {k: v for k, v in (current.get("limits") or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
     for cat, value in changes.items():
@@ -110,7 +111,7 @@ def save_limits(config_dir: Path, changes: dict, known: set[str]) -> dict[str, f
                     "Remove a line to stop tracking that category against a limit.",
            "limits": dict(sorted(limits.items()))}
     tmp = path.with_name(FILE + ".tmp")
-    tmp.write_text(json.dumps(out, indent=2) + "\n")
+    tmp.write_text(json.dumps(with_saved_notes(path, out), indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     return out["limits"]
 

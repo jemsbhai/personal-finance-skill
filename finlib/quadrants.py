@@ -41,16 +41,17 @@ def suggest(description: str) -> str | None:
     return None
 
 
-def load(config_dir: Path | None) -> dict[str, str]:
+def load(config_dir: Path | None, warnings: list[str] | None = None) -> dict[str, str]:
     from .config import load_json
     if not config_dir:
         return {}
-    raw = load_json(Path(config_dir) / FILE, {}).get("sources") or {}
+    raw = load_json(Path(config_dir) / FILE, {}, warnings=warnings).get("sources") or {}
     return {str(k): v for k, v in raw.items() if v in CODES or v == NOT_INCOME}
 
 
 def save(config_dir: Path, key: str, quadrant: str | None, known: set[str]) -> dict[str, str]:
     """Put one income source in a box ("E", "S", "B", "I"), mark it not income ("X"), or clear it (None)."""
+    from .config import with_saved_notes
     if key not in known:
         raise ValueError("unknown income source")
     if quadrant is not None and quadrant not in CODES and quadrant != NOT_INCOME:
@@ -65,7 +66,7 @@ def save(config_dir: Path, key: str, quadrant: str | None, known: set[str]) -> d
                     "I investor, X not income. The Budget tab edits this file. Keys are the payer and the account it lands in.",
            "sources": dict(sorted(current.items()))}
     tmp = path.with_name(FILE + ".tmp")
-    tmp.write_text(json.dumps(out, indent=2) + "\n")
+    tmp.write_text(json.dumps(with_saved_notes(path, out), indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     return out["sources"]
 

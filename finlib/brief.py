@@ -98,10 +98,9 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
         if (current - observed).total_seconds() / 3600 > STALE_HOURS:
             out.append("WARNING: that is older than a day and a half. Say so before anything else: balances may have moved.")
     warnings = list((h.get("data_quality") or {}).get("warnings", []))
-    warnings += balance_warnings(bal, data["accounts"], now)
-    for warning in dict.fromkeys(warnings):
-        out.append(f"WARNING: {warning}")
-    if warnings:
+    warnings += balance_warnings(bal, h.get("tracked_accounts", data["accounts"]), now)
+    append_warnings(warnings)
+    if shown_warnings:
         out.append("Assessment incomplete: do not conclude that nothing needs attention from these estimates.")
     if not sync.get("connected"):
         out.append("Bank sync is not connected, so nothing updates by itself.")

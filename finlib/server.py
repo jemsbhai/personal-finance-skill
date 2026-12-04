@@ -14,7 +14,7 @@ import threading
 from . import budget, db, quadrants, report, simplefin
 from .categorize import CATEGORY_GROUPS
 from .importer import recategorize
-from .config import ConfigError, load_json
+from .config import ConfigError, load_json, with_saved_notes
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _SYNC_LOCK = threading.Lock()   # one bank sync at a time
@@ -242,7 +242,7 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     if "pending" in current:
                         current["pending"] = [p for p in current["pending"] if p["account_id"] not in incoming]
                     tmp = bal_path.with_name("balances.json.tmp")
-                    tmp.write_text(json.dumps(current, indent=2) + "\n")
+                    tmp.write_text(json.dumps(with_saved_notes(bal_path, current), indent=2) + "\n", encoding="utf-8")
                     tmp.replace(bal_path)
                     return self._json({"ok": True})
                 if path == "/api/quadrant":

@@ -349,14 +349,19 @@ def upcoming_bills(cards: list[dict], streams: list[dict], accounts: dict[str, d
         for d in _pay_dates(d, pay["cadence"], pay.get("schedule_days") or [], today, horizon):
             add(d, "Paycheck (estimated)", pay["typical_cents"], pay["account_id"], "pay")
 
-    for t in transfers:  # money you moved that the bank balances don't show yet (report.py decides which)
+    for index, t in enumerate(transfers):  # report.py reconciles each side against that account's snapshot
         d = max(_d(t["date"]), today)
         note = f"You recorded this on {_d(t['date']):%b} {_d(t['date']).day}"
         if accounts.get(t["to"], {}).get("type") == "credit":   # a card payment you made: only the cash side counts
             add(d, f"Your payment to {t['to_name']}", -t["amount_cents"], t["from"], "transfer", note)
             continue
-        add(d, f"Your transfer from {t['from_name']}", t["amount_cents"], t["to"], "transfer", note)
-        add(d, f"Your transfer to {t['to_name']}", -t["amount_cents"], t["from"], "transfer", note)
+        transfer_id = t.get("id", f"recorded:{index}")
+        if t.get("pending_to", True):
+            add(d, f"Your transfer from {t['from_name']}", t["amount_cents"], t["to"], "transfer", note,
+                internal_transfer_id=transfer_id)
+        if t.get("pending_from", True):
+            add(d, f"Your transfer to {t['to_name']}", -t["amount_cents"], t["from"], "transfer", note,
+                internal_transfer_id=transfer_id)
 
     order = {"transfer": -1, "pay": 0, "card_payment": 1, "bill": 2, "charge": 3, "due": 4}
     events.sort(key=lambda e: (e["date"], order[e["kind"]]))
@@ -379,6 +384,17 @@ def upcoming_bills(cards: list[dict], streams: list[dict], accounts: dict[str, d
 
 
 OUTLOOK_DAYS = 30
+
+
+def net_cash_events(events: list[dict]) -> list[dict]:
+    """Cancel both outstanding legs of the same move in household totals, never a lone leg."""
+    cash = [e for e in events if e.get("affects_cash") and not e.get("in_balance")]
+    moved = defaultdict(int)
+    for e in cash:
+        if e.get("internal_transfer_id") is not None:
+            moved[(e["internal_transfer_id"], e["date"])] += e["amount_cents"]
+    return [e for e in cash if e.get("internal_transfer_id") is None
+            or moved[(e["internal_transfer_id"], e["date"])]]
 
 
 def account_outlook(bills: dict, balances: dict, accounts: dict[str, dict], projection: dict | None, pay: dict | None,
@@ -430,15 +446,15 @@ def account_outlook(bills: dict, balances: dict, accounts: dict[str, dict], proj
                  "cash_cents": round(extra[k]["cash"] * 100) if (extra.get(k) or {}).get("cash") is not None else None,
                  "as_of_time": (extra.get(k) or {}).get("as_of_time")}
                 for k, v in (balances.get("accounts") or {}).items() if accounts.get(k, {}).get("type") == "brokerage"]
-    # money moved between your own accounts comes out of one and into another: it isn't spent, so the totals leave it out
-    moved = sum(-i["amount_cents"] for r in rows for i in r["items"]
-                if i["kind"] == "transfer" and i["name"].startswith("Your transfer to") and i["before_payday"])
-    out_before = sum(r["out_before_payday_cents"] for r in rows) - moved if payday else None
+    # A pair cancels; when one snapshot already includes the move, the remaining leg still changes the total.
+    before = [e for e in net_cash_events(cash) if payday and e["date"] < payday]
+    out_before = -sum(e["amount_cents"] for e in before if e["amount_cents"] < 0) if payday else None
+    transfer_in = sum(e["amount_cents"] for e in before if e.get("internal_transfer_id") is not None and e["amount_cents"] > 0)
     return {"accounts": rows, "invested": invested, "next_payday": payday, "payday_cents": (pay or {}).get("typical_cents"),
             "from": today.isoformat(), "until": until, "days": days,
             "total_cents": sum(held.values()),
             "out_before_payday_cents": out_before,
-            "left_before_payday_cents": sum(held.values()) - out_before if payday else None,
+            "left_before_payday_cents": sum(held.values()) + transfer_in - out_before if payday else None,
             "everyday_per_day_cents": (views.get("all") or {}).get("per_day_cents", 0),
             "expected_before_payday_cents": expected("all")}
 
