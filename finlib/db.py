@@ -46,6 +46,17 @@ CREATE INDEX IF NOT EXISTS tx_date     ON transactions(date);
 CREATE INDEX IF NOT EXISTS tx_merchant ON transactions(merchant_key);
 CREATE INDEX IF NOT EXISTS tx_account  ON transactions(account_id);
 
+-- Every imported source row keeps its identity even when two sources describe
+-- the same transaction. A CSV row must not be reused to hide a later bank row.
+CREATE TABLE IF NOT EXISTS transaction_sources (
+    source_uid       TEXT PRIMARY KEY,
+    transaction_id   INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    source_type      TEXT NOT NULL,
+    account_identity TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS source_transaction ON transaction_sources(transaction_id);
+CREATE INDEX IF NOT EXISTS source_account ON transaction_sources(account_identity);
+
 -- Fixes made in the dashboard: one category per merchant.
 CREATE TABLE IF NOT EXISTS merchant_rules (
     merchant_key TEXT PRIMARY KEY,
@@ -84,6 +95,12 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    # Older CSV rows already have deterministic ids. Bank rows are adopted when
+    # their provider ids are next seen, since old databases did not retain them.
+    conn.execute("INSERT OR IGNORE INTO transaction_sources(source_uid, transaction_id, source_type, account_identity) "
+                 "SELECT 'csv:' || uid, id, 'csv', account_id FROM transactions "
+                 "WHERE source_file IS NULL OR source_file NOT LIKE 'simplefin:%'")
+    conn.commit()
     return conn
 
 

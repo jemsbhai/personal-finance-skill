@@ -24,7 +24,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -198,8 +198,9 @@ def _clean(text, limit: int = 300) -> str:
 
 def _cents(text) -> int | None:
     try:
-        return int((Decimal(str(text)) * 100).to_integral_value())
-    except (InvalidOperation, ValueError, TypeError):
+        value = Decimal(str(text))
+        return int((value * 100).to_integral_value()) if value.is_finite() else None
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -249,6 +250,10 @@ def normalize(payload: dict) -> tuple[list[dict], list[dict]]:
                          "category": mcc_category(t.get("mcc"))})
         accounts.append({
             "id": str(a["id"]),
+            "source_identity": "sf:" + json.dumps(
+                ["v2", str(a["conn_id"]), str(a["id"])] if a.get("conn_id") else
+                ["v1", str(org.get("domain") or org.get("sfin-url") or org.get("id") or org.get("name") or "legacy"), str(a["id"])],
+                separators=(",", ":")),
             "org": _clean(org.get("name") or conn.get("org_name") or conn.get("name") or org.get("domain") or conn.get("org_url"), 80),
             "name": _clean(a.get("name"), 120),
             "currency": _clean(a.get("currency"), 12),
@@ -258,6 +263,9 @@ def normalize(payload: dict) -> tuple[list[dict], list[dict]]:
             "transactions": txns,
             "pending": pending,
         })
+    counts = Counter(a["id"] for a in accounts)
+    for a in accounts:
+        a["id_is_unique"] = counts[a["id"]] == 1
     messages = [{"code": _clean(e.get("code"), 40), "msg": _clean(e.get("msg"))}
                 for e in payload.get("errlist") or [] if isinstance(e, dict) and e.get("msg")]
     if not messages:
@@ -268,6 +276,35 @@ def normalize(payload: dict) -> tuple[list[dict], list[dict]]:
             seen.add(m["msg"])
             unique.append(m)
     return accounts, unique
+
+
+def _identity(account: dict) -> str:
+    return account.get("source_identity") or account["id"]
+
+
+def _choice_id(account: dict) -> str:
+    # Keep old, human-facing ids where unambiguous; collisions need scoped ids.
+    return account["id"] if account.get("id_is_unique", True) else _identity(account)
+
+
+def _prepare_mapping(mapping: dict, accounts: list[dict], guesses: dict) -> None:
+    """Upgrade old account-id keys only when the provider scope is unambiguous."""
+    for account in accounts:
+        identity, old_id = _identity(account), account["id"]
+        if identity != old_id and old_id in mapping:
+            old = mapping.pop(old_id)
+            if account.get("id_is_unique", True):
+                mapping.setdefault(identity, old)
+            # With an old ambiguous id, both connections must be matched afresh.
+        entry = mapping.setdefault(identity, {"account": None, "suggested": guesses.get(_choice_id(account), "skip")})
+        entry.update(source_id=old_id, source_identity=identity)
+
+
+def _check_currency(account: dict) -> None:
+    currency = account.get("currency", "USD")
+    if currency != "USD":
+        raise SimpleFinError(f"{account.get('name') or 'An account'} uses {currency or 'an unspecified currency'}. "
+                             "Only USD accounts are supported; choose Don't import for this account.")
 
 
 # ------------------------------------------------------------------ matching SimpleFIN accounts to yours
@@ -294,7 +331,8 @@ def suggest(sf_accounts: list[dict], my_accounts: list[dict], skip_last4: tuple[
         by_org_sf[_org_key(a["org"] + " " + a["name"]) or ""].append(a)
     scored = []
     for order, a in enumerate(sf_accounts):
-        out[a["id"]] = "skip"
+        choice_id = _choice_id(a)
+        out[choice_id] = "skip"
         text = f"{a['name']} {a['id']}"
         digits = set(re.findall(r"(?<!\d)\d{4}(?!\d)", text)) | {m[-4:] for m in re.findall(r"\d{5,}", text)}
         if digits & set(skip_last4):
@@ -313,7 +351,7 @@ def suggest(sf_accounts: list[dict], my_accounts: list[dict], skip_last4: tuple[
             if any(w in a["name"].lower() for w in _TYPE_WORDS.get(mine.get("type", ""), ())):
                 score += 1
             if score >= 3:
-                scored.append((-score, order, a["id"], mine["id"]))
+                scored.append((-score, order, choice_id, mine["id"]))
     used: set[str] = set()
     for _, _, sf_id, mine_id in sorted(scored):   # best match first, so the right last 4 digits beat a look-alike listed earlier
         if out[sf_id] == "skip" and mine_id not in used:
@@ -324,29 +362,33 @@ def suggest(sf_accounts: list[dict], my_accounts: list[dict], skip_last4: tuple[
 
 # ------------------------------------------------------------------ sync
 
-def _csv_rows(conn, account_id: str, start: str, end: str) -> dict[int, list[date]]:
+def _csv_rows(conn, account_id: str, start: str, end: str, *, unclaimed: bool = False) -> dict[int, list[dict]]:
     """Dates of transactions that did not come from SimpleFIN, by amount."""
-    rows: dict[int, list[date]] = defaultdict(list)
-    for r in conn.execute("SELECT date, amount_cents FROM transactions WHERE account_id = ? AND date BETWEEN ? AND ? "
-                          "AND (source_file IS NULL OR source_file NOT LIKE 'simplefin:%')", (account_id, start, end)):
-        rows[r["amount_cents"]].append(date.fromisoformat(r["date"]))
+    rows: dict[int, list[dict]] = defaultdict(list)
+    sql = ("SELECT id, date, amount_cents, description, merchant_hint FROM transactions t "
+           "WHERE account_id = ? AND date BETWEEN ? AND ? "
+           "AND (source_file IS NULL OR source_file NOT LIKE 'simplefin:%')")
+    if unclaimed:
+        sql += " AND NOT EXISTS (SELECT 1 FROM transaction_sources s WHERE s.transaction_id = t.id AND s.source_type = 'simplefin')"
+    for r in conn.execute(sql, (account_id, start, end)):
+        rows[r["amount_cents"]].append(dict(r))
     return rows
 
 
-def split_new(txns: list[dict], existing: dict[int, list[date]], sign: int = 1) -> tuple[list[dict], int]:
+def split_new(txns: list[dict], existing: dict[int, list[dict]], sign: int = 1) -> tuple[list[dict], int]:
     """Pair each SimpleFIN row with at most one existing row (same amount, within MATCH_DAYS).
     Returns (rows with no partner, how many were paired)."""
     pool = {amt: list(ds) for amt, ds in existing.items()}
     fresh, paired = [], 0
     for t in sorted(txns, key=lambda t: t["date"]):
-        if take_match(pool, t["amount_cents"] * sign, date.fromisoformat(t["date"])):
+        if take_match(pool, t["amount_cents"] * sign, date.fromisoformat(t["date"]), t["description"], t.get("payee")):
             paired += 1
         else:
             fresh.append(t)
     return fresh, paired
 
 
-def _amount_sign(txns: list[dict], existing: dict[int, list[date]]) -> int | None:
+def _amount_sign(txns: list[dict], existing: dict[int, list[dict]]) -> int | None:
     """SimpleFIN says deposits are positive. Check against rows already here; None when there is too little overlap."""
     as_is = split_new(txns, existing, 1)[1]
     flipped = split_new(txns, existing, -1)[1]
@@ -355,7 +397,34 @@ def _amount_sign(txns: list[dict], existing: dict[int, list[date]]) -> int | Non
     return 1 if as_is > flipped else -1
 
 
+def _remap_history(conn, identity: str, target: str) -> None:
+    """Move all bank-source history, including rows outside the current fetch window.
+
+    A row shared with a CSV is split instead: correcting a bank match must not
+    steal an independently imported transaction from the old account.
+    """
+    rows = conn.execute("SELECT s.source_uid, t.id FROM transaction_sources s JOIN transactions t ON t.id = s.transaction_id "
+                        "WHERE s.source_type = 'simplefin' AND s.account_identity = ? AND t.account_id != ?",
+                        (identity, target)).fetchall()
+    for row in rows:
+        shared = conn.execute("SELECT 1 FROM transaction_sources WHERE transaction_id = ? AND source_type = 'csv'",
+                              (row["id"],)).fetchone()
+        if shared:
+            fields = "date, description, merchant, merchant_key, amount_cents, bank_category, bank_type, merchant_hint, hint_kind, category, kind"
+            uid = hashlib.sha256(f"remap|{row['source_uid']}|{target}".encode()).hexdigest()
+            cur = conn.execute(f"INSERT INTO transactions(uid, account_id, {fields}, source_file) "
+                               f"SELECT ?, ?, {fields}, ? FROM transactions WHERE id = ?",
+                               (uid, target, "simplefin:remapped account", row["id"]))
+            conn.execute("UPDATE transaction_sources SET transaction_id = ? WHERE source_uid = ?", (cur.lastrowid, row["source_uid"]))
+            conn.execute("UPDATE transactions SET source_file = 'csv:retained after account remap' WHERE id = ?", (row["id"],))
+        else:
+            conn.execute("UPDATE transactions SET account_id = ? WHERE id = ?", (target, row["id"]))
+
+
 def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None = None, account_type: str = "bank") -> dict:
+    _check_currency(acct)
+    identity = _identity(acct)
+    _remap_history(conn, identity, my_id)
     latest = ((today or date.today()) + timedelta(days=1)).isoformat()
     txns = [t for t in acct["transactions"] if t["date"] <= latest]   # nothing dated in the future
     if not txns:
@@ -368,21 +437,47 @@ def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None
         if found:
             entry["amount_sign"] = found
     sign = entry.get("amount_sign") or 1
-    fresh, paired = split_new(txns, existing, sign)
+    pool = _csv_rows(conn, my_id, lo, hi, unclaimed=True)
+    paired = 0
     added = 0
     source = f"simplefin:{acct['org']} {acct['name']}".strip()[:120]
-    for t in fresh:
-        uid = hashlib.sha1(f"sfin|{acct['id']}|{t['id']}".encode()).hexdigest()
+    for t in sorted(txns, key=lambda row: row["date"]):
+        uid = hashlib.sha256(json.dumps(["simplefin", identity, t["id"]], separators=(",", ":")).encode()).hexdigest()
+        source_uid = "sfin:" + uid
+        stored = conn.execute("SELECT t.id, t.source_file FROM transaction_sources s JOIN transactions t ON t.id = s.transaction_id "
+                              "WHERE s.source_uid = ?", (source_uid,)).fetchone()
+        if not stored and acct.get("id_is_unique", True):
+            legacy_uid = hashlib.sha1(f"sfin|{acct['id']}|{t['id']}".encode()).hexdigest()
+            stored = conn.execute("SELECT t.id, t.source_file FROM transactions t WHERE t.uid = ? "
+                                  "AND NOT EXISTS (SELECT 1 FROM transaction_sources s WHERE s.transaction_id = t.id AND s.source_type = 'simplefin')",
+                                  (legacy_uid,)).fetchone()
+            if stored:
+                conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'simplefin', ?)", (source_uid, stored["id"], identity))
+                conn.execute("UPDATE transactions SET account_id = ? WHERE id = ?", (my_id, stored["id"]))
+        if stored:
+            # Provider corrections must not be lost to INSERT OR IGNORE. Keep CSV
+            # descriptions when two sources were reconciled into that CSV row.
+            if (stored["source_file"] or "").startswith("simplefin:"):
+                conn.execute("UPDATE transactions SET date = ?, description = ?, amount_cents = ?, merchant_hint = ?, bank_category = ? WHERE id = ?",
+                             (t["date"], t["description"], t["amount_cents"] * sign, t.get("payee"), t.get("category"), stored["id"]))
+            paired += 1
+            continue
+        matched = take_match(pool, t["amount_cents"] * sign, date.fromisoformat(t["date"]), t["description"], t.get("payee"), account_type)
+        if matched:
+            conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'simplefin', ?)", (source_uid, matched["id"], identity))
+            paired += 1
+            continue
         cur = conn.execute(
             "INSERT OR IGNORE INTO transactions(uid, account_id, date, description, merchant, merchant_key, amount_cents, "
             "bank_category, bank_type, merchant_hint, hint_kind, category, kind, source_file) "
             "VALUES(?, ?, ?, ?, '', '', ?, ?, NULL, ?, ?, 'Other', 'spend', ?)",
-            (uid, my_id, t["date"], t["description"], t["amount_cents"] * sign, t.get("category"), t["payee"],
+            (uid, my_id, t["date"], t["description"], t["amount_cents"] * sign, t.get("category"), t.get("payee"),
              # money moving inside an investment account is never everyday spending
              (_fidelity_kind(t["description"], t["amount_cents"] * sign) or "transfer") if account_type == "brokerage" else None,
              source))
         added += cur.rowcount
-    return {"added": added, "already_here": paired + (len(fresh) - added)}
+        conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'simplefin', ?)", (source_uid, cur.lastrowid, identity))
+    return {"added": added, "already_here": paired}
 
 
 def _apply_balances(config_dir: Path, pairs: list[tuple[dict, dict, dict]], today: date) -> None:
@@ -455,8 +550,7 @@ def refresh_accounts(data_dir: Path, config_dir: Path, fetcher=fetch) -> dict:
     _save_snapshot(data_dir, accounts, messages)
     mapping = load_map(config_dir)
     guesses = suggest(accounts, my_accounts(config_dir), _skip_digits(config_dir))
-    for a in accounts:
-        mapping.setdefault(a["id"], {"account": None, "suggested": guesses.get(a["id"], "skip")})
+    _prepare_mapping(mapping, accounts, guesses)
     save_map(config_dir, mapping)
     return {"accounts": len(accounts), "messages": messages}
 
@@ -506,9 +600,14 @@ def sync(conn, data_dir: Path, config_dir: Path, rules_path: Path, *, force: boo
     mapping = load_map(config_dir)
     mine = {a["id"]: a for a in my_accounts(config_dir)}
     guesses = suggest(accounts, list(mine.values()), _skip_digits(config_dir))
+    _prepare_mapping(mapping, accounts, guesses)
+    # Validate the whole mapped batch before any ledger or balance changes.
+    for a in accounts:
+        if mapping[_identity(a)].get("account") in mine:
+            _check_currency(a)
     results, pairs, unmatched = [], [], 0
     for a in accounts:
-        entry = mapping.setdefault(a["id"], {"account": None, "suggested": guesses.get(a["id"], "skip")})
+        entry = mapping[_identity(a)]
         target = entry.get("account")
         if target is None:
             unmatched += 1
@@ -544,8 +643,8 @@ def status(conn, data_dir: Path, config_dir: Path) -> dict:
     result = json.loads(db.get_meta(conn, "simplefin_last_result") or "null")
     accounts = []
     for a in snap.get("accounts", []):
-        entry = mapping.get(a["id"], {})
-        accounts.append({"id": a["id"], "org": a["org"], "name": a["name"], "balance_cents": a["balance_cents"],
+        entry = mapping.get(_identity(a), mapping.get(a["id"], {}))
+        accounts.append({"id": _choice_id(a), "org": a["org"], "name": a["name"], "balance_cents": a["balance_cents"],
                          "available_cents": a["available_cents"], "balance_date": a["balance_date"],
                          "account": entry.get("account"), "suggested": entry.get("suggested") or "skip"})
     stale = bool(connected and (not last or datetime.now() - datetime.fromisoformat(last) > AUTO_AFTER))
@@ -563,7 +662,14 @@ def set_matches(config_dir: Path, choices: dict[str, str]) -> None:
     for sf_id, target in choices.items():
         if target not in valid:
             raise SimpleFinError("That account choice isn't one of yours.")
-        entry = mapping.setdefault(str(sf_id), {})
+        key = str(sf_id)
+        if key not in mapping:
+            matches = [k for k, value in mapping.items() if value.get("source_id") == key]
+            if len(matches) > 1:
+                raise SimpleFinError("That bank account id belongs to more than one connection. Reload the matching screen.")
+            if matches:
+                key = matches[0]
+        entry = mapping.setdefault(key, {})
         if entry.get("account") != target:
             entry.pop("amount_sign", None)
             entry.pop("balance_sign", None)

@@ -63,9 +63,11 @@ def parse_money(text: str | None) -> int | None:
         s = s[1:]
     try:
         value = Decimal(s)
-    except InvalidOperation:
+        if not value.is_finite():
+            return None
+        cents = int((value * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, OverflowError):
         return None
-    cents = int((value * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     return -cents if neg else cents
 
 
@@ -81,10 +83,13 @@ def read_rows(path: str | Path) -> list[list[str]]:
     if text is None:
         text = raw.decode("latin-1")
     rows = []
-    for row in csv.reader(io.StringIO(text)):
-        cells = [c.strip() for c in row]
-        if any(cells):
-            rows.append(cells)
+    try:
+        for row in csv.reader(io.StringIO(text), strict=True):
+            cells = [c.strip() for c in row]
+            if any(cells):
+                rows.append(cells)
+    except csv.Error as exc:
+        raise UnknownFormat(f"Malformed CSV: {exc}. No rows from this file were imported.") from None
     return rows
 
 
@@ -347,12 +352,81 @@ PAYMENT_WORDS = re.compile(r"\b(PAYMENT|PYMT|PMT|AUTOPAY|AUTO PAY|THANK YOU)\b",
 
 
 def card_sign_flipped(txns: list[RawTxn]) -> bool:
-    """Card exports disagree on sign. Purchases must come out negative and payments positive."""
+    """Infer a convention only from consistent, explicitly named card payments."""
     payments = [t for t in txns if PAYMENT_WORDS.search(t.description) and t.amount_cents]
     if payments:
-        return sum(1 for t in payments if t.amount_cents > 0) < len(payments) / 2
-    nonzero = [t for t in txns if t.amount_cents]
-    return bool(nonzero) and sum(1 for t in nonzero if t.amount_cents > 0) > len(nonzero) / 2
+        signs = {t.amount_cents > 0 for t in payments}
+        if len(signs) == 1:
+            return not signs.pop()
+    raise UnknownFormat("The credit-card amount sign is ambiguous. Set this account's amount_sign in accounts.json "
+                        "to 1 when purchases are negative, or -1 when purchases are positive. No rows were imported.")
+
+
+def _validate_rows(rows: list[list[str]], fmt: str) -> None:
+    """Reject partial imports. Recognized single-cell disclosure/footer lines are not transactions."""
+    expected_columns = None
+    if fmt in ("wells_fargo", "pnc"):
+        start, dates, amounts = (0 if fmt == "wells_fargo" else 1), [0], [1]
+    else:
+        required = {
+            "capital_one": {"transaction date", "description", "debit", "credit"},
+            "apple_card": {"transaction date", "description", "merchant", "type", "amount (usd)"},
+            "bank_of_america_business_card": {"cardholder name", "trans. date", "description", "amount", "transaction type"},
+            "bank_of_america_card": {"posted date", "payee", "amount"},
+            "fidelity": {"run date", "action"},
+        }.get(fmt)
+        if required:
+            header, col = _find_header(rows, required)
+        else:
+            header, col = None, None
+            for index, row in enumerate(rows[:40]):
+                names = [_norm(c) for c in row]
+                if (_first(names, DATE_HEADERS) is not None and _first(names, DESC_HEADERS) is not None
+                        and (_first(names, AMOUNT_HEADERS) is not None or
+                             (_first(names, DEBIT_HEADERS) is not None and _first(names, CREDIT_HEADERS) is not None))):
+                    header, col = index, {name: i for i, name in enumerate(names)}
+                    break
+        if header is None:
+            return
+        start = header + 1
+        expected_columns = len(rows[header])
+        date_names = {
+            "capital_one": ("transaction date", "posted date"),
+            "apple_card": ("transaction date", "clearing date"),
+            "bank_of_america_business_card": ("trans. date", "posting date"),
+            "bank_of_america_card": ("posted date",),
+            "fidelity": ("run date",),
+        }.get(fmt, tuple(name for name in DATE_HEADERS if name in col)[:1])
+        dates = [col[name] for name in date_names if name in col]
+        amount_headers = ("amount ($)", "amount", "amount (usd)") if fmt == "fidelity" else AMOUNT_HEADERS
+        amount_names = [name for name in amount_headers if name in col]
+        separate = fmt == "capital_one" or not amount_names
+        amounts = ([col[name] for name in DEBIT_HEADERS + CREDIT_HEADERS if name in col]
+                   if separate else [col[amount_names[0]]])
+    errors = []
+    for index in range(start, len(rows)):
+        row = rows[index]
+        # Bank disclosures have no amount/description cells. Do not silently skip
+        # populated transaction-shaped rows just because a date is unparseable.
+        if len(row) == 1 and re.match(r"^(the data and information|this information|disclaimer\b|total\b)", row[0], re.I):
+            continue
+        if expected_columns is not None and any(value.strip() for value in row[expected_columns:]):
+            errors.append(f"row {index + 1}: more fields than the header (check quoted commas)")
+            continue
+        def cells(indices):
+            return [row[i] if i < len(row) else "" for i in indices]
+        if not any(parse_date(value) for value in cells(dates)):
+            errors.append(f"row {index + 1}: invalid or missing date")
+            continue
+        values = cells(amounts)
+        populated = [value for value in values if value.strip()]
+        if not populated or any(parse_money(value) is None for value in populated):
+            errors.append(f"row {index + 1}: invalid or missing amount")
+    if errors:
+        detail = "; ".join(errors[:5])
+        if len(errors) > 5:
+            detail += f"; and {len(errors) - 5} more invalid rows"
+        raise UnknownFormat(f"{detail}. No rows from this file were imported; correct the export and try again.")
 
 
 # (name, parser, sign is certain for this format)
@@ -362,12 +436,14 @@ PARSERS = (
     ("bank_of_america_business_card", parse_bofa_business, True),
     ("bank_of_america_card", parse_bofa_card, True),
     ("fidelity", parse_fidelity, True),
-    ("wells_fargo", parse_wells_fargo, False),
-    ("pnc", parse_pnc, False),
+    ("wells_fargo", parse_wells_fargo, True),
+    ("pnc", parse_pnc, True),
 )
 
 
-def parse_file(path: str | Path, account_type: str) -> tuple[str, list[RawTxn]]:
+def parse_file(path: str | Path, account_type: str, *, amount_sign: int | None = None) -> tuple[str, list[RawTxn]]:
+    if amount_sign is not None and (type(amount_sign) is not int or amount_sign not in (1, -1)):
+        raise UnknownFormat("amount_sign must be 1 or -1 in accounts.json")
     rows = read_rows(path)
     if not rows:
         raise UnknownFormat("the file is empty")
@@ -375,6 +451,9 @@ def parse_file(path: str | Path, account_type: str) -> tuple[str, list[RawTxn]]:
         txns = fn(rows)
         if txns is None:
             continue
+        _validate_rows(rows, name)
+        if not txns:
+            raise UnknownFormat("No valid transaction rows were found; the file was not marked imported.")
         if account_type == "credit" and not sign_certain and card_sign_flipped(txns):
             for t in txns:
                 t.amount_cents = -t.amount_cents
@@ -382,7 +461,12 @@ def parse_file(path: str | Path, account_type: str) -> tuple[str, list[RawTxn]]:
     generic = parse_generic(rows)
     if generic is not None:
         txns, sign_certain = generic
-        if account_type == "credit" and not sign_certain and card_sign_flipped(txns):
+        _validate_rows(rows, "generic")
+        if not txns:
+            raise UnknownFormat("No valid transaction rows were found; the file was not marked imported.")
+        flip = not sign_certain and (amount_sign == -1 or
+               (amount_sign is None and account_type == "credit" and card_sign_flipped(txns)))
+        if flip:
             for t in txns:
                 t.amount_cents = -t.amount_cents
         return "generic", txns
