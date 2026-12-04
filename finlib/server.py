@@ -229,8 +229,14 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     current["as_of_time"] = oldest if oldest and "T" in oldest else None
                     current["as_of"] = oldest[:10] if oldest else None
                     current["source"] = "you"
-                    for stale in ("note", "posted", "pending", "invested"):   # the bank's own details belong to its own numbers
-                        current.pop(stale, None)
+                    current.setdefault("source_by_account", {}).update({k: {"source": "you"} for k in incoming})
+                    current.pop("note", None)
+                    # A manual edit invalidates bank metadata only for the edited account.
+                    for stale in ("posted", "invested"):
+                        if stale in current:
+                            current[stale] = {k: v for k, v in current[stale].items() if k not in incoming}
+                    if "pending" in current:
+                        current["pending"] = [p for p in current["pending"] if p["account_id"] not in incoming]
                     tmp = bal_path.with_name("balances.json.tmp")
                     tmp.write_text(json.dumps(current, indent=2) + "\n")
                     tmp.replace(bal_path)
@@ -242,6 +248,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     known = set(quadrants.build(txns, {}, date.today())["keys"])
                     try:
                         quadrants.save(Path(config_dir), str(body.get("key", "")), body.get("quadrant"), known)
+                    except ConfigError:
+                        raise
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
                     return self._json({"ok": True})
@@ -250,6 +258,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                         return self._json({"error": "no budget in the demo"}, 400)
                     try:
                         saved = budget.save_limits(Path(config_dir), body.get("limits"), set(budget.flexible_categories()))
+                    except ConfigError:
+                        raise
                     except ValueError as e:
                         return self._json({"error": str(e)}, 400)
                     return self._json({"ok": True, "limits": saved})

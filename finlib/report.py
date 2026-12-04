@@ -126,6 +126,8 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
         configured_cards = {c["account_id"] for c in cards_cfg}
         warnings += [f"{a['name']}: card settings are missing; debt and payment estimates are incomplete."
                      for a in acct_rows if a["type"] == "credit" and a["id"] not in configured_cards]
+        warnings += [f"{c['name']}: card balance is unknown; debt totals are incomplete."
+                     for c in cards_cfg if c.get("balance") is None]
         warnings += money_health.get("warnings", [])
         warnings += (money_health.get("projection") or {}).get("warnings", [])
         warnings = list(dict.fromkeys(warnings))

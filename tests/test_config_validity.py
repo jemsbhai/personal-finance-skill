@@ -65,6 +65,47 @@ class ConfigurationValidity(unittest.TestCase):
             httpd.server_close()
             thread.join(timeout=5)
 
+    def request(self, path, body):
+        handler = server.make_handler(self.root / "data" / "test.db", self.cfg / "rules.json",
+                                      self.root / "dashboard", False, self.cfg)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        conn = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+        try:
+            conn.request("POST", path, json.dumps(body), {"X-Finances": "1", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+    def test_invalid_budget_post_preserves_configuration_error_status(self):
+        (self.cfg / "budget.json").write_text("{", encoding="utf-8")
+        status, result = self.request("/api/budget", {"limits": {"Groceries": 100}})
+        self.assertEqual(status, 422)
+        self.assertEqual(result["code"], "invalid_config")
+        self.assertEqual((self.cfg / "budget.json").read_text(encoding="utf-8"), "{")
+
+    def test_manual_balance_edit_preserves_other_accounts_metadata(self):
+        self.conn.execute("INSERT INTO accounts(id,name,type) VALUES('other','Other','bank')")
+        self.conn.commit()
+        self.write("balances.json", {"accounts": {"bank": 100, "other": 900}, "as_of": "2026-11-01",
+                   "posted": {"bank": 100, "other": 950},
+                   "pending": [{"account_id": "bank", "amount_cents": -100, "date": None},
+                               {"account_id": "other", "amount_cents": -5000, "date": None}],
+                   "source_by_account": {"other": {"source": "SimpleFIN", "identity": "synthetic"}}})
+        status, result = self.request("/api/balances", {"accounts": {"bank": 200}})
+        self.assertEqual(status, 200, result)
+        balances = config.load_json(self.cfg / "balances.json", {})
+        self.assertEqual(balances["as_of"], "2026-11-01")
+        self.assertEqual(balances["posted"], {"other": 950})
+        self.assertEqual([p["account_id"] for p in balances["pending"]], ["other"])
+        self.assertEqual(balances["source_by_account"]["bank"], {"source": "you"})
+        self.assertEqual(balances["source_by_account"]["other"]["identity"], "synthetic")
+
     def test_missing_optional_file_is_different_from_bad_existing_file(self):
         self.assertEqual(health.load_json(self.cfg / "profile.json", {}), {})
         (self.cfg / "profile.json").write_text("null", encoding="utf-8")
@@ -86,6 +127,11 @@ class ConfigurationValidity(unittest.TestCase):
                     ('{"accounts": {"bank": NaN}}', "balances.json"),
                     ('{"accounts": {"bank": 20}, "as_of": "2026-02-31"}', "balances.json"),
                     ('{"cards": [{"account_id": "card", "minimum_due": -1}]}', "cards.json")]
+        examples += [('{"accounts": {}, "pending": [null]}', "balances.json"),
+                     ('{"accounts": {}, "invested": {"broker": {"cash": "bad"}}}', "balances.json"),
+                     ('{"cards": [{"account_id": "card", "pay_from": {}}]}', "cards.json"),
+                     ('{"accounts": []}', "simplefin_map.json"),
+                     ('{"accounts": {"feed": {"account": "bank", "amount_sign": true}}}', "simplefin_map.json")]
         for text, name in examples:
             with self.subTest(text=text):
                 (self.cfg / name).write_text(text, encoding="utf-8")

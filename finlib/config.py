@@ -72,11 +72,16 @@ def validate(filename: str, value) -> None:
                 if "last4" in row:
                     require(isinstance(row["last4"], list) and all(isinstance(x, str) for x in row["last4"]), field + ".last4", "a list of strings")
             else:
+                for k in ("name", "pay_from", "autopay_note"):
+                    if k in row and (row[k] is not None or k == "name"):
+                        require(isinstance(row[k], str), field + "." + k, "a string")
                 for k in ("balance", "credit_line", "minimum_due", "purchase_apr", "autopay_amount"):
                     if row.get(k) is not None:
                         number(row[k], field + "." + k, k != "balance")
                 for k in ("due_date", "autopay_date", "as_of", "minimum_paid_for"):
                     stamp(row.get(k), field + "." + k)
+                for k in ("minimum_payment_cleared_at", "balance_as_of_time"):
+                    stamp(row.get(k), field + "." + k, True)
                 for k in ("past_due", "business"):
                     if k in row:
                         require(isinstance(row[k], bool), field + "." + k, "true or false")
@@ -93,6 +98,28 @@ def validate(filename: str, value) -> None:
             require(isinstance(value["as_of_by_account"], dict), "as_of_by_account", "an object")
             for account, timestamp in value["as_of_by_account"].items():
                 stamp(timestamp, "as_of_by_account." + account, True)
+        if "pending" in value:
+            require(isinstance(value["pending"], list), "pending", "a list")
+            for index, row in enumerate(value["pending"]):
+                field = f"pending[{index}]"
+                require(isinstance(row, dict), field, "an object")
+                require(isinstance(row.get("account_id"), str), field + ".account_id", "a string")
+                require(isinstance(row.get("description", ""), str), field + ".description", "a string")
+                number(row.get("amount_cents"), field + ".amount_cents")
+                require(isinstance(row["amount_cents"], int), field + ".amount_cents", "integer cents")
+                stamp(row.get("date"), field + ".date")
+        for key in ("invested", "source_by_account"):
+            if key in value:
+                require(isinstance(value[key], dict), key, "an object")
+                for account, row in value[key].items():
+                    field = key + "." + account
+                    require(isinstance(row, dict), field, "an object")
+                    if key == "invested":
+                        if row.get("cash") is not None:
+                            number(row["cash"], field + ".cash")
+                        stamp(row.get("as_of_time"), field + ".as_of_time", True)
+                        if "name" in row:
+                            require(isinstance(row["name"], str), field + ".name", "a string")
     elif filename == "profile.json":
         if value.get("annual_gross_income") is not None:
             number(value["annual_gross_income"], "annual_gross_income", True)
@@ -107,6 +134,15 @@ def validate(filename: str, value) -> None:
                 number(item, "limits." + name, True)
             else:
                 require(item in ("E", "S", "B", "I", "X"), "sources." + name, "E, S, B, I or X")
+    elif filename == "simplefin_map.json":
+        require(isinstance(value.get("accounts", {}), dict), "accounts", "an object")
+        for ident, row in value.get("accounts", {}).items():
+            field = "accounts." + ident
+            require(isinstance(row, dict), field, "an object")
+            require(row.get("account") is None or isinstance(row["account"], str), field + ".account", "a string or null")
+            for key in ("amount_sign", "balance_sign"):
+                if key in row:
+                    require(type(row[key]) is int and row[key] in (-1, 1), field + "." + key, "1 or -1")
 
 
 def balance_warnings(balances: dict, accounts: list[dict], now: datetime) -> list[str]:
