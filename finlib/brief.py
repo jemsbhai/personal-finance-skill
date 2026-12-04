@@ -75,6 +75,8 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
         return f"{name} ({a.get('institution', '')} ...{last4.group(0)})" if full and last4 else name
 
     out: list[str] = [f"MONEY CHECK for {today:%A}, {today:%b} {today.day}, {today.year}", ""]
+    for warning in dict.fromkeys([*(h.get("warnings") or []), *((h.get("projection") or {}).get("warnings") or [])]):
+        out.append(f"WARNING: {warning}")
 
     # ---- how fresh the numbers are
     bal = h["balances"]
@@ -142,13 +144,13 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
     # ---- available to spend, by pay period
     spend = h.get("spend") or {"periods": []}
     if spend["periods"]:
-        out += ["", "== AVAILABLE TO SPEND (after scheduled withdrawals and unconfirmed payment reserves) =="]
+        out += ["", "== AVAILABLE TO SPEND (after scheduled withdrawals and payment reserves) =="]
         for p in spend["periods"]:
             span = f"{'Now' if p['current'] else day(p['from'], today)} to {day(p['last_day'], today)} ({p['days']} days)"
             start = f"{money(p['starts_with_cents'])} in the accounts" if p["current"] else f"{money(p['in_cents'])} coming in"
             if p["current"] and p["in_cents"]:
                 start += f" plus {money(p['in_cents'])} coming in"
-            reserve = f", {money(p['reserved_cents'])} reserved for unconfirmed minimum payments" if p.get("reserved_cents") else ""
+            reserve = f", {money(p['reserved_cents'])} reserved for minimum payments not yet reflected in bank balances" if p.get("reserved_cents") else ""
             line = f"{span}: {start}, {money(p['out_cents'])} scheduled out{reserve}, so {money(p['available_cents'])} available"
             line += f" (about {money(p['per_day_cents'])} a day)." if p["available_cents"] > 0 else " (nothing left for everyday spending)."
             if p.get("usual_cents"):
@@ -215,7 +217,8 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
         out += ["", f"== ON YOUR CARDS, NEXT {SOON_DAYS} DAYS (no cash leaves a bank account) =="]
         for e in card:
             if e["kind"] == "due":
-                out.append(f"  {day(e['date'], today):<12} PROBLEM: {e['name']}. {e.get('note') or ''}".rstrip())
+                state = "PENDING" if e.get("payment_status") == "confirmed_pending_clear" else "PROBLEM"
+                out.append(f"  {day(e['date'], today):<12} {state}: {e['name']}. {e.get('note') or ''}".rstrip())
             else:
                 state = {"cancel": " (marked to cancel)", "review": " (not decided yet)"}.get(e.get("status"), "")
                 out.append(f"  {day(e['date'], today):<12} {money(e['amount_cents'], True):>11}  {item_name(e)} on {label(e['account_id'])}{state}")
