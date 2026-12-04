@@ -350,12 +350,22 @@ def parse_generic(rows):
 
 PAYMENT_WORDS = re.compile(r"\b(PAYMENT|PYMT|PMT|AUTOPAY|AUTO PAY|THANK YOU)\b", re.I)
 CARD_REPAYMENT = re.compile(
-    r"^(?:(?:(?:ONLINE|MOBILE|AUTOMATIC|ACH) )?PAYMENT (?:RECEIVED|THANK YOU)|THANK YOU FOR YOUR PAYMENT)$", re.I)
+    r"^(?:(?:(?:ONLINE|MOBILE|AUTOMATIC|ACH) )?PAYMENT (?:RECEIVED|THANK YOU)(?: .*)?|"
+    r"THANK YOU FOR YOUR PAYMENT(?: .*)?|PAYMENT|AUTOMATIC PAYMENT|AUTOPAY(?: PYMT| PMT| PAYMENT)?|AUTO PAY)$", re.I)
+
+
+def is_card_repayment(description: str) -> bool:
+    """Recognize issuer repayment labels, including punctuation and location suffixes.
+
+    A merchant name followed by PAYMENT/AUTOPAY is not a card repayment label.
+    """
+    text = re.sub(r"[^A-Z0-9]+", " ", description.upper()).strip()
+    return bool(CARD_REPAYMENT.fullmatch(text)) and not re.search(r"\b(?:REFUND|REFUNDED|REVERSAL|REVERSED|RETURNED)\b", text)
 
 
 def card_sign_flipped(txns: list[RawTxn]) -> bool:
     """Infer a convention only from consistent, explicitly named card payments."""
-    payments = [t for t in txns if CARD_REPAYMENT.fullmatch(" ".join(t.description.split())) and t.amount_cents]
+    payments = [t for t in txns if is_card_repayment(t.description) and t.amount_cents]
     if payments:
         signs = {t.amount_cents > 0 for t in payments}
         if len(signs) == 1:
@@ -405,22 +415,29 @@ def _validate_rows(rows: list[list[str]], fmt: str) -> None:
         separate = fmt == "capital_one" or not amount_names
         amounts = ([col[name] for name in DEBIT_HEADERS + CREDIT_HEADERS if name in col]
                    if separate else [col[amount_names[0]]])
+    def cells(row, indices):
+        return [row[i] if i < len(row) else "" for i in indices]
+
+    last_transaction = max((index for index in range(start, len(rows))
+                            if any(parse_date(value) for value in cells(rows[index], dates))), default=start - 1)
     errors = []
     for index in range(start, len(rows)):
         row = rows[index]
-        # Bank disclosures have no amount/description cells. Do not silently skip
-        # populated transaction-shaped rows just because a date is unparseable.
-        if len(row) == 1 and re.match(r"^(the data and information|this information|disclaimer\b|total\b)", row[0], re.I):
+        # Fidelity's export ends with several arbitrary single-cell disclosures.
+        # Only trailing non-transaction lines are footers: the same malformed
+        # row between transactions must still reject the file.
+        date_shaped = bool(row and re.match(r"^\d{1,4}[-/]\w{1,3}[-/]\d{1,4}\b", row[0]))
+        trailing_text = index > last_transaction and len(row) == 1 and not parse_date(row[0]) and not date_shaped
+        if trailing_text and (fmt == "fidelity" or re.match(
+                r"^(the data and information|this information|disclaimer\b|total\b)", row[0], re.I)):
             continue
         if expected_columns is not None and any(value.strip() for value in row[expected_columns:]):
             errors.append(f"row {index + 1}: more fields than the header (check quoted commas)")
             continue
-        def cells(indices):
-            return [row[i] if i < len(row) else "" for i in indices]
-        if not any(parse_date(value) for value in cells(dates)):
+        if not any(parse_date(value) for value in cells(row, dates)):
             errors.append(f"row {index + 1}: invalid or missing date")
             continue
-        values = cells(amounts)
+        values = cells(row, amounts)
         populated = [value for value in values if value.strip()]
         if not populated or any(parse_money(value) is None for value in populated):
             errors.append(f"row {index + 1}: invalid or missing amount")
@@ -454,9 +471,7 @@ def parse_file(path: str | Path, account_type: str, *, amount_sign: int | None =
         if txns is None:
             continue
         _validate_rows(rows, name)
-        if not txns:
-            raise UnknownFormat("No valid transaction rows were found; the file was not marked imported.")
-        if account_type == "credit" and not sign_certain and card_sign_flipped(txns):
+        if txns and account_type == "credit" and not sign_certain and card_sign_flipped(txns):
             for t in txns:
                 t.amount_cents = -t.amount_cents
         return name, txns
@@ -464,9 +479,7 @@ def parse_file(path: str | Path, account_type: str, *, amount_sign: int | None =
     if generic is not None:
         txns, sign_certain = generic
         _validate_rows(rows, "generic")
-        if not txns:
-            raise UnknownFormat("No valid transaction rows were found; the file was not marked imported.")
-        flip = not sign_certain and (amount_sign == -1 or
+        flip = bool(txns) and not sign_certain and (amount_sign == -1 or
                (amount_sign is None and account_type == "credit" and card_sign_flipped(txns)))
         if flip:
             for t in txns:

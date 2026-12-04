@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import db
 from .categorize import classify, load_user_rules, slug
-from .parsers import PAYMENT_WORDS, RawTxn, UnknownFormat, parse_file
+from .parsers import RawTxn, UnknownFormat, is_card_repayment, parse_file
 
 
 def load_accounts(config_path: str | Path) -> list[dict]:
@@ -38,36 +38,84 @@ def sync_accounts(conn, accounts: list[dict], inbox: Path) -> dict[str, dict]:
 MATCH_DAYS = 4  # maximum posting-date drift, only with supporting merchant evidence
 
 
+def _matching_description(description: str) -> str:
+    """Discard labeled reference suffixes, not merchant or peer-recipient words."""
+    text = " ".join(description.upper().split())
+    text = re.sub(r"\s+(?:CONFIRMATION|CONF|REFERENCE|REF|TRACE)(?:\s+(?:NUMBER|NO\.?|ID))?"
+                  r"[\s:#=-]+[A-Z0-9-]*\d[A-Z0-9-]*$", "", text)
+    return text.strip(" ,;:#()[]-")
+
+
+def _identity_prefix(left: str, right: str) -> bool:
+    """A feed may omit trailing merchant words; partial words are not evidence."""
+    if {left, right} & {"unknown", "transfer", "card-payment"}:
+        return False
+    peers = ("zelle", "venmo", "cash-app", "cashapp", "apple-cash")
+    if (left not in peers and right not in peers and
+            any(key.startswith(tuple(peer + "-" for peer in peers)) for key in (left, right))):
+        return False  # a shorter recipient name may be a different person
+    shorter, longer = sorted((left.split("-"), right.split("-")), key=len)
+    return (len(shorter) >= 2 or len(shorter[0]) >= 8) and longer[:len(shorter)] == shorter
+
+
+def _opaque_description(text: str) -> bool:
+    words = set(re.findall(r"[A-Z]+", text.upper()))
+    generic = {"UNKNOWN", "NO", "DESCRIPTION", "MERCHANT", "POS", "ACH", "CARD", "DEBIT", "CREDIT",
+               "PURCHASE", "TRANSACTION", "PAYMENT", "PYMT", "PMT", "WITHDRAWAL", "DEPOSIT", "TRANSFER",
+               "ONLINE", "ELECTRONIC", "PENDING", "POSTED", "AUTHORIZED", "AUTH", "ON"}
+    return not words.difference(generic)
+
+
 def take_match(pool: dict[int, list[dict]], amount_cents: int, d: date,
                description: str, merchant_hint: str | None = None, account_type: str = "bank") -> dict | None:
     """Consume one unambiguous cross-source match; an amount alone is not an identity."""
     candidates = pool.get(amount_cents) or []
     def merchant(text, hint):
+        hint = hint if hint and not _opaque_description(hint) else None
         return classify(text, amount_cents, "", "bank", merchant_hint=hint)[1]
+    description = _matching_description(description)
     key = merchant(description, merchant_hint)
     exact = re.sub(r"\W+", "", description.casefold())
+    opaque = _opaque_description(description) and _opaque_description(merchant_hint or "")
     scored = []
+    nearby = []
     for row in candidates:
         distance = abs((date.fromisoformat(row["date"]) - d).days)
         if distance > MATCH_DAYS:
             continue
-        other = re.sub(r"\W+", "", row["description"].casefold())
-        other_key = merchant(row["description"], row.get("merchant_hint"))
+        other_description = _matching_description(row["description"])
+        other = re.sub(r"\W+", "", other_description.casefold())
+        other_key = merchant(other_description, row.get("merchant_hint"))
+        other_opaque = _opaque_description(other_description) and _opaque_description(row.get("merchant_hint") or "")
+        hints_conflict = bool(merchant_hint and row.get("merchant_hint") and
+                              not _opaque_description(merchant_hint) and not _opaque_description(row["merchant_hint"]) and
+                              key != other_key and not _identity_prefix(key, other_key))
+        nearby.append((row, other_key, other_opaque, hints_conflict))
+        if hints_conflict:
+            continue
         # Broad category labels such as Transfer must never equate unrelated payees.
-        same_merchant = key == other_key and key not in {"unknown", "transfer", "card-payment"}
-        same_text = bool(exact) and exact == other
+        same_merchant = not (opaque or other_opaque) and key == other_key and key not in {"unknown", "transfer", "card-payment"}
+        same_text = not (opaque or other_opaque) and bool(exact) and exact == other
         # Some feeds shorten a payee. Only accept that evidence on the same day.
-        shortened = distance == 0 and min(len(key), len(other_key)) >= 6 and (
-            key.startswith(other_key) or other_key.startswith(key))
+        shortened = not (opaque or other_opaque) and distance == 0 and _identity_prefix(key, other_key)
         interest = distance == 0 and "interest" in exact and "interest" in other
         # A recognizable institution is stronger evidence than the generic Transfer key.
         transfer = key == other_key == "transfer" and any(
             word in exact and word in other for word in ("fidelity", "schwab", "vanguard", "robinhood"))
         card_payment = (account_type == "credit" and amount_cents > 0 and distance == 0
-                        and PAYMENT_WORDS.search(description) and PAYMENT_WORDS.search(row["description"]))
+                        and is_card_repayment(description) and is_card_repayment(other_description))
         if same_text or same_merchant or shortened or interest or transfer or card_payment:
             scored.append(((0 if same_text else 1, distance), row))
     if not scored:
+        # Posting dates and shortened feed names can differ. Broaden only when
+        # the amount/date window contains exactly one candidate and its visible
+        # identity agrees, or one source has no identifying merchant words at all.
+        # Two different named merchants must never be paired just by amount.
+        if len(nearby) == 1:
+            row, other_key, other_opaque, hints_conflict = nearby[0]
+            if not hints_conflict and (_identity_prefix(key, other_key) or opaque or other_opaque):
+                candidates.remove(row)
+                return row
         return None
     best = min(score for score, _ in scored)
     matches = [row for score, row in scored if score == best]

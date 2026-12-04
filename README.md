@@ -87,7 +87,7 @@ After that:
 
 What a sync does:
 
-- Adds transactions using the bank's account and transaction identifiers. CSV/feed overlap is matched only when the account, amount, date and merchant evidence agree; the match is remembered so a later charge cannot reuse it. Ambiguous matches are kept as separate rows for review rather than discarded.
+- Adds transactions using the bank's account and transaction identifiers. CSV/feed overlap allows up to four days of posting-date drift and normalizes trailing confirmation/reference numbers. A shortened merchant name with date drift, or a source with no merchant identity, can match only one candidate of the same account and amount in that window. Different named merchants or recipients remain separate, and the match is remembered so a later charge cannot reuse it. Ambiguous matches are kept as separate rows for review rather than discarded.
 - Updates bank balances in `config/balances.json`, and the balance of each card that is listed in `config/cards.json`.
 - Shows any message SimpleFIN returns, such as a bank that needs you to sign in again on SimpleFIN's site.
 
@@ -113,9 +113,9 @@ You can use the dashboard without SimpleFIN, or use both.
 
 Importing again is safe. A file that was already imported is skipped, and so is any row that is already in the database.
 
-The importer knows the CSV layouts of Capital One, Apple Card, Bank of America, Wells Fargo, PNC and Fidelity. Other CSVs need a date column, a description column and either one amount column or separate debit and credit columns. Invalid transaction rows reject the whole file with row numbers and reasons; fix the export and import again. A rejected file is not marked already imported.
+The importer knows the CSV layouts of Capital One, Apple Card, Bank of America, Wells Fargo, PNC and Fidelity. Other CSVs need a date column, a description column and either one amount column or separate debit and credit columns. A recognized header with no activity imports successfully with zero rows. Fidelity's trailing single-cell disclosure paragraphs are accepted; malformed rows between transactions or populated invalid transaction rows reject the whole file with row numbers and reasons. Fix the export and import again. A rejected file is not marked already imported.
 
-For a generic credit-card CSV with one amount column, the program can infer the sign only from consistently signed, explicitly named card payments. Otherwise set `"amount_sign": 1` on that account in `config/accounts.json` if purchases are negative, or `"amount_sign": -1` if purchases are positive. This avoids turning a refund-only export into purchases. The setting also works for generic bank exports with reversed signs. Recognized formats and separate debit/credit columns keep their defined conventions.
+For a generic credit-card CSV with one amount column, the program can infer the sign only from consistently signed issuer repayment labels, including `Payment`, `AUTOMATIC PAYMENT - THANK YOU` and `PAYMENT*THANK YOU` with a location suffix. Merchant names containing "payment", refunds and mixed-sign repayments do not establish a convention. Otherwise set `"amount_sign": 1` on that account in `config/accounts.json` if purchases are negative, or `"amount_sign": -1` if purchases are positive. This avoids turning a refund-only export into purchases. The setting also works for generic bank exports with reversed signs. Recognized formats and separate debit/credit columns keep their defined conventions.
 
 Correcting a bank-account match moves history with a recorded provider identity on the next sync, including older rows outside the fetch window. If a transaction also came from a CSV in the old account, that independent CSV row is retained. Existing mapping keys and fetched transactions are upgraded automatically when their provider identity is unambiguous; colliding legacy account IDs must be matched again. Rows imported by older versions outside the current bank fetch window have no recorded provider identity and cannot be reassigned automatically.
 

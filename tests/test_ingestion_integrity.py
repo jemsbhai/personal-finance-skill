@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,6 +73,55 @@ class IngestionIntegrity(unittest.TestCase):
         self.csv([RawTxn("2026-11-29", "NETFLIX.COM", -1799)])
         self.assertEqual(self.sync([bank_tx("netflix", "2026-12-01", "Netflix", -1799)])["added"], 0)
         self.assertEqual(len(self.rows()), 1)
+
+    def test_unique_opaque_description_can_reconcile_in_either_order(self):
+        self.csv([RawTxn("2026-12-01", "POS PURCHASE", -500)])
+        self.assertEqual(self.sync([bank_tx("coffee", "2026-12-03")])["added"], 0)
+        self.sync([bank_tx("b-coffee", "2026-12-03")], account="b", id="remote-b")
+        self.assertEqual(self.csv([RawTxn("2026-12-01", "POS PURCHASE", -500)], account="b"), 0)
+        self.assertEqual(len(self.rows()), 2)
+
+    def test_opaque_description_does_not_choose_between_multiple_candidates(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500), RawTxn("2026-12-02", "Parking Garage", -500)])
+        self.assertEqual(self.sync([bank_tx("unknown", "2026-12-03", "POS PURCHASE")])["added"], 1)
+
+    def test_repeated_opaque_text_does_not_choose_nearest_of_multiple_candidates(self):
+        self.csv([RawTxn("2026-12-01", "POS PURCHASE", -500), RawTxn("2026-12-02", "POS PURCHASE", -500)])
+        self.assertEqual(self.sync([bank_tx("unknown", "2026-12-03", "POS PURCHASE")])["added"], 1)
+
+    def test_shortened_name_with_date_drift_does_not_choose_between_candidates(self):
+        self.csv([RawTxn("2026-11-30", "Acme Supply North", -500), RawTxn("2026-12-01", "Acme Supply South", -500)])
+        self.assertEqual(self.sync([bank_tx("acme", "2026-12-03", "Acme Supply")])["added"], 1)
+
+    def test_lowercase_merchant_hints_are_not_opaque(self):
+        self.csv([RawTxn("2026-12-01", "POS PURCHASE", -500, merchant_hint="coffee shop")])
+        other = {**bank_tx("parking", "2026-12-03", "POS TRANSACTION"), "payee": "parking garage"}
+        self.assertEqual(self.sync([other])["added"], 1)
+
+    def test_identical_generic_text_does_not_override_conflicting_hints(self):
+        self.csv([RawTxn("2026-12-01", "POS PURCHASE", -500, merchant_hint="coffee shop")])
+        other = {**bank_tx("parking", "2026-12-03", "POS PURCHASE"), "payee": "parking garage"}
+        self.assertEqual(self.sync([other])["added"], 1)
+
+    def test_generic_hint_does_not_erase_named_merchant_contradiction(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500, merchant_hint="merchant")])
+        other = {**bank_tx("parking", "2026-12-03", "Parking Garage"), "payee": "merchant"}
+        self.assertEqual(self.sync([other])["added"], 1)
+
+    def test_reference_words_in_named_merchants_are_not_stripped(self):
+        for description in ("Reference Books", "Reference 123", "Acme Reference Library", "Zelle to Reference Carter"):
+            with self.subTest(description=description):
+                pool = {-500: [{"date": "2026-12-01", "description": description}]}
+                self.assertIsNone(importer.take_match(pool, -500, date(2026, 12, 3), "Coffee Shop"))
+
+    def test_partial_words_and_different_peer_recipients_do_not_match(self):
+        for left, right in (("Book Shop", "Book Shoppe"),
+                            ("ZELLE PAYMENT TO MORGAN CARTER CONFIRMATION# ZX482610", "Zelle to Morgan Jones"),
+                            ("Zelle to Morgan Carter", "Zelle to Morgan"),
+                            ("TRANSFER TO SAVINGS", "TRANSFER FROM CHECKING")):
+            with self.subTest(left=left, right=right):
+                pool = {-500: [{"date": "2026-12-01", "description": left}]}
+                self.assertIsNone(importer.take_match(pool, -500, date(2026, 12, 3), right))
 
     def test_bank_transaction_correction_updates_existing_row(self):
         self.sync([bank_tx("one")])
@@ -222,9 +271,68 @@ class CsvValidation(unittest.TestCase):
         with self.assertRaisesRegex(UnknownFormat, "invalid or missing date"):
             parse_file(path, "bank")
 
-    def test_empty_statement_is_not_marked_successful(self):
-        with self.assertRaisesRegex(UnknownFormat, "No valid transaction"):
-            parse_file(self.file("Date,Description,Amount\n"), "bank")
+    def test_recognized_header_only_statements_are_valid(self):
+        for header, expected in (("Date,Description,Amount", "generic"),
+                                 ("Transaction Date,Description,Debit,Credit", "capital_one"),
+                                 ("Run Date,Action,Description,Amount ($)", "fidelity")):
+            for account_type in ("bank", "credit"):
+                with self.subTest(header=header, account_type=account_type):
+                    self.assertEqual(parse_file(self.file(header + "\n"), account_type), (expected, []))
+
+    def test_empty_and_unrecognized_files_still_fail(self):
+        for content in ("", "not a statement\n", "Date,Description\n"):
+            with self.subTest(content=content), self.assertRaises(UnknownFormat):
+                parse_file(self.file(content), "bank")
+
+    def test_fidelity_trailing_multiline_disclosures_are_accepted(self):
+        content = ("Run Date,Action,Description,Amount ($)\n"
+                   "12/01/2026,DIRECT DEPOSIT,Example payroll,2500.00\n"
+                   '"The data and information are provided for your convenience."\n'
+                   '"Brokerage services are provided by an affiliated company, member organizations."\n'
+                   '"Investment products involve risk and values may change."\n')
+        fmt, rows = parse_file(self.file(content), "bank")
+        self.assertEqual(fmt, "fidelity")
+        self.assertEqual([(row.date, row.amount_cents) for row in rows], [("2026-12-01", 250000)])
+
+    def test_fidelity_malformed_interior_and_populated_trailing_rows_reject(self):
+        header = "Run Date,Action,Description,Amount ($)\n"
+        valid = "12/01/2026,DIRECT DEPOSIT,Example payroll,2500.00\n"
+        for rows in (valid + "This information is malformed here\n" + valid,
+                     valid + "invalid,WITHDRAWAL,Example bill,-5\n",
+                     valid + "12/02/2026,WITHDRAWAL,Example bill,invalid\n",
+                     valid + "12/99/2026\n", valid + "2026-11-31\n"):
+            with self.subTest(rows=rows), self.assertRaisesRegex(UnknownFormat, "row 3:"):
+                parse_file(self.file(header + rows), "bank")
+
+    def test_issuer_repayment_variants_infer_both_sign_conventions(self):
+        for label in ("Payment", "AUTOMATIC PAYMENT - THANK YOU", "PAYMENT*THANK YOU BOSTON MA"):
+            for multiplier in (1, -1):
+                content = ("Date,Description,Amount\n"
+                           f"2026-12-01,{label},{100 * multiplier}\n"
+                           f"2026-12-02,Example Grocery,{-50 * multiplier}\n")
+                with self.subTest(label=label, multiplier=multiplier):
+                    rows = parse_file(self.file(content), "credit")[1]
+                    self.assertEqual([row.amount_cents for row in rows], [10000, -5000])
+
+    def test_mixed_sign_repayment_rows_remain_ambiguous(self):
+        content = ("Date,Description,Amount\n2026-12-01,Payment,100\n"
+                   "2026-12-02,AUTOMATIC PAYMENT - THANK YOU,-100\n2026-12-03,Example Grocery,50\n")
+        with self.assertRaisesRegex(UnknownFormat, "amount sign is ambiguous"):
+            parse_file(self.file(content), "credit")
+
+    def test_header_only_import_records_zero_activity_and_is_idempotent(self):
+        inbox = self.root / "inbox" / "Card"
+        inbox.mkdir(parents=True)
+        (inbox / "statement.csv").write_text("Date,Description,Amount\n", encoding="utf-8")
+        config = self.root / "accounts.json"
+        config.write_text(json.dumps({"accounts": [{"id": "a", "name": "A", "type": "credit", "folder": "Card"}]}))
+        with closing(db.connect(self.root / "test.db")) as conn:
+            result = importer.import_inbox(conn, inbox.parent, config, self.root / "rules.json")[0]
+            self.assertEqual((result["status"], result["rows"], result["added"], result["from"], result["to"]),
+                             ("imported", 0, 0, None, None))
+            self.assertEqual(conn.execute("SELECT rows, added FROM imports").fetchone()[:], (0, 0))
+            self.assertEqual(importer.import_inbox(conn, inbox.parent, config, self.root / "rules.json")[0]["status"],
+                             "already imported")
 
     def test_refund_only_card_export_requires_explicit_convention(self):
         path = self.file("Date,Description,Amount\n2026-12-01,Merchant refund,12.00\n2026-12-02,Other refund,20.00\n")
@@ -234,7 +342,8 @@ class CsvValidation(unittest.TestCase):
         self.assertEqual([row.amount_cents for row in rows], [1200, 2000])
 
     def test_merchant_payment_word_is_not_evidence_of_card_repayment(self):
-        for description in ("HOSPITAL PAYMENT", "INSURANCE AUTOPAY", "AUTOMATIC PAYMENT TO MERCHANT"):
+        for description in ("HOSPITAL PAYMENT", "INSURANCE AUTOPAY", "AUTOMATIC PAYMENT TO MERCHANT",
+                            "PAYMENT RECEIVED REFUND", "PAYMENT THANK YOU REVERSAL", "PAYMENT RETURNED"):
             path = self.file(f"Date,Description,Amount\n2026-12-01,{description},100.00\n2026-12-02,GROCERY,50.00\n")
             with self.subTest(description=description), self.assertRaisesRegex(UnknownFormat, "amount sign is ambiguous"):
                 parse_file(path, "credit")
@@ -277,6 +386,100 @@ class CsvValidation(unittest.TestCase):
             self.assertEqual([row["added"] for row in result], [1, 1])
             again = importer.import_inbox(conn, self.root / "inbox", config, self.root / "rules.json")
             self.assertTrue(all(row["status"] == "already imported" for row in again))
+
+
+class ReconstructedReviewOverlap(unittest.TestCase):
+    """Synthetic equivalents of the review's ten pairs; its exact fixture was not attached."""
+
+    PAIRS = [
+        ("2026-12-01", "ZELLE PAYMENT TO MORGAN CARTER CONFIRMATION# ZX482610", "2026-12-01", "Zelle to Morgan Carter", 10000),
+        ("2026-12-01", "ACME SUPPLY CO #123 CHICAGO IL", "2026-12-03", "Acme Supply", 2917),
+        ("2026-11-29", "NETFLIX.COM", "2026-12-01", "Netflix", 1799),
+        ("2026-12-01", "KROGER #123", "2026-12-01", "Kroger", 6500),
+        ("2026-12-01", "GEICO INSURANCE", "2026-12-01", "Geico", 9900),
+        ("2026-12-01", "City Water", "2026-12-01", "CITY WATER", 15000),
+        ("2026-12-01", "Acme Books", "2026-12-01", "ACME BOOKS", 4500),
+        ("2026-12-01", "Vendor Eight", "2026-12-01", "VENDOR EIGHT", 20000),
+        ("2026-12-01", "Metro Power", "2026-12-01", "METRO POWER", 12500),
+        ("2026-12-01", "Apartment Rent", "2026-12-01", "APARTMENT RENT", 25088),
+    ]
+
+    def exercise_overlap(self, *, csv_first, legacy):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cfg, inbox = root / "config", root / "inbox" / "Card"
+            cfg.mkdir()
+            inbox.mkdir(parents=True)
+            (cfg / "accounts.json").write_text(json.dumps({"accounts": [
+                {"id": "a", "name": "Example Card", "type": "credit", "folder": "Card", "amount_sign": 1}]}))
+            (cfg / "cards.json").write_text('{"cards": []}')
+            (cfg / "balances.json").write_text('{"accounts": {}}')
+            simplefin.save_map(cfg, {"remote-a": {"account": "a", "amount_sign": 1}})
+            statement = "Date,Description,Amount\n" + "".join(
+                f"{csv_day},{csv_desc},-{cents // 100}.{cents % 100:02d}\n"
+                for csv_day, csv_desc, _, _, cents in self.PAIRS)
+            (inbox / "statement.csv").write_text(statement, encoding="utf-8")
+            payload = {"accounts": [{"id": "remote-a", "name": "Example Card", "currency": "USD",
+                        "org": {"name": "Example Bank", "domain": "example.test"},
+                        "balance": "0", "available-balance": "0", "transactions": [
+                            {"id": f"txn-{index}", "posted": int(datetime.fromisoformat(feed_day).replace(tzinfo=timezone.utc).timestamp()),
+                             "description": feed_desc, "amount": f"-{cents // 100}.{cents % 100:02d}"}
+                            for index, (_, _, feed_day, feed_desc, cents) in enumerate(self.PAIRS)]}]}
+            path = root / "test.db"
+            conn = db.connect(path)
+            try:
+                def import_csv():
+                    return importer.import_inbox(conn, inbox.parent, cfg / "accounts.json", cfg / "rules.json")[0]
+
+                def sync_feed():
+                    # Exercise the complete sync path without opening credentials or making a request.
+                    with patch.object(simplefin, "load_access", return_value="synthetic-test-connection"):
+                        return simplefin.sync(conn, root / "data", cfg, cfg / "rules.json", today=TODAY,
+                                              fetcher=lambda *args: payload)
+
+                first = import_csv if csv_first else sync_feed
+                second = sync_feed if csv_first else import_csv
+                self.assertEqual(first()["added"], 10)
+                if legacy:
+                    # Reconstruct main's pre-provenance schema and provider uid format.
+                    if not csv_first:
+                        for index, (_, _, _, feed_description, _) in enumerate(self.PAIRS):
+                            uid = hashlib.sha1(f"sfin|remote-a|txn-{index}".encode()).hexdigest()
+                            conn.execute("UPDATE transactions SET uid = ? WHERE description = ?", (uid, feed_description))
+                    conn.execute("DROP TABLE source_matches")
+                    conn.execute("DROP TABLE transaction_sources")
+                    conn.commit()
+                    conn.close()
+                    conn = db.connect(path)
+                self.assertEqual(second()["added"], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*), -SUM(amount_cents) FROM transactions").fetchone()[:],
+                                 (10, 108204))
+                # Force another local processing pass, independent of file/request throttling.
+                conn.execute("DELETE FROM imports")
+                conn.execute("DELETE FROM meta WHERE key = 'simplefin_last_sync'")
+                self.assertEqual(import_csv()["added"], 0)
+                self.assertEqual(sync_feed()["added"], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*), -SUM(amount_cents) FROM transactions").fetchone()[:],
+                                 (10, 108204))
+                expected = {(csv_description if csv_first else feed_description): -cents
+                            for _, csv_description, _, feed_description, cents in self.PAIRS}
+                self.assertEqual(dict(conn.execute("SELECT description, amount_cents FROM transactions")), expected)
+                sources = conn.execute("SELECT source_type, COUNT(DISTINCT transaction_id) FROM transaction_sources GROUP BY source_type").fetchall()
+                self.assertEqual([tuple(row) for row in sources], [("csv", 10), ("simplefin", 10)])
+            finally:
+                conn.close()
+
+    def test_csv_then_feed_reconstructed_ten_pairs(self):
+        self.exercise_overlap(csv_first=True, legacy=False)
+
+    def test_feed_then_csv_reconstructed_ten_pairs(self):
+        self.exercise_overlap(csv_first=False, legacy=False)
+
+    def test_legacy_csv_then_feed_reconstructed_ten_pairs(self):
+        self.exercise_overlap(csv_first=True, legacy=True)
+
+    def test_legacy_feed_then_csv_reconstructed_ten_pairs(self):
+        self.exercise_overlap(csv_first=False, legacy=True)
 
 
 class BalanceRemapSafety(unittest.TestCase):
