@@ -172,6 +172,13 @@ class ConfigCompatibility(unittest.TestCase):
         self.assertEqual(warnings, [])
 
     def test_untracked_inbox_and_retired_rows_do_not_invalidate_assessment(self):
+        # A clean assessment also requires enough real observations for the financial-history checks.
+        # Savings intentionally has only a balance; all activity belongs to the configured checking account.
+        self.conn.executemany(
+            "INSERT INTO transactions(uid,account_id,date,description,merchant,merchant_key,amount_cents,category,kind) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            [(f"synthetic-history-{i}", "checking", (self.today - timedelta(days=i)).isoformat(),
+              "Synthetic groceries", "Groceries", "groceries", -100, "Groceries", "spend") for i in range(1, 215)])
         (self.root / "inbox" / "Venmo").mkdir(parents=True)
         importer.sync_accounts(self.conn, self.accounts, self.root / "inbox")
         self.conn.executemany("INSERT INTO accounts(id,name,type) VALUES(?,?,?)",
