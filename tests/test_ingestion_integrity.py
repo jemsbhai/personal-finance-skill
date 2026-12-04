@@ -1,14 +1,16 @@
 """Regression cases for source identity and lossless imports; all data is synthetic."""
 import hashlib
+import http.client
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-from finlib import db, importer, simplefin
+from finlib import db, importer, server, simplefin
 from finlib.parsers import RawTxn, UnknownFormat, parse_file, parse_money
 
 
@@ -85,6 +87,16 @@ class IngestionIntegrity(unittest.TestCase):
         self.assertEqual(tuple(row), ("2026-12-02", -600))
         self.assertEqual(len(self.rows()), 1)
 
+    def test_refreshed_csv_reuses_corrected_identity_without_losing_extra_occurrences(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")])
+        self.sync([bank_tx("one", "2026-12-02", "Corrected Coffee Shop", -600)])
+        corrected = RawTxn("2026-12-02", "Coffee Shop", -600)
+        self.assertEqual(self.csv([corrected]), 0)
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.csv([corrected, corrected]), 1)
+        self.assertEqual(len(self.rows()), 2)
+
     def test_remapping_moves_history_outside_current_fetch_window(self):
         self.sync([bank_tx("old", "2026-01-01"), bank_tx("new")])
         self.sync([bank_tx("new")], account="b")
@@ -119,6 +131,14 @@ class IngestionIntegrity(unittest.TestCase):
         self.sync([bank_tx("one")], account="a")
         self.sync([bank_tx("one")], account="b")
         self.assertEqual([row["account_id"] for row in self.rows()], ["a", "b"])
+
+    def test_remap_back_keeps_corrected_csv_alias_outside_fetch_window(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")])
+        self.sync([bank_tx("one", "2026-12-02", "Coffee Shop", -600)], account="b")
+        self.sync([], account="a")
+        self.assertEqual(self.csv([RawTxn("2026-12-02", "Coffee Shop", -600)]), 0)
+        self.assertEqual(len(self.rows()), 1)
 
     def test_protocol_scopes_prevent_account_and_transaction_id_collisions(self):
         payload = {"accounts": [
@@ -320,6 +340,42 @@ class BalanceRemapSafety(unittest.TestCase):
         self.assertTrue(old["balance_reconfirmation_required"])
         self.assertEqual(current["balance_identity"], "sf:test")
         self.assertEqual(current["balance"], 1000)
+        self.assertIn("balance is unknown", self.read("balances.json")["remap_warnings"]["a"])
+        with closing(db.connect(":memory:")) as conn:
+            status = simplefin.status(conn, self.cfg / "data", self.cfg)
+        self.assertTrue(any("balance is unknown" in message["msg"] for message in status["messages"]))
+
+    def test_manual_balance_confirmation_clears_only_confirmed_account_warning(self):
+        self.write("balances.json", {"accounts": {"a": 500, "b": 1000},
+                   "source_by_account": {"a": {"source": "SimpleFIN", "identity": "old"},
+                                         "b": {"source": "SimpleFIN", "identity": "other"}},
+                   "remap_warnings": {"a": "Confirm A", "b": "Confirm B"}})
+        database = self.cfg / "data" / "test.db"
+        with closing(db.connect(database)) as conn:
+            importer.sync_accounts(conn, self.accounts, self.cfg / "inbox")
+            conn.commit()
+        handler = server.make_handler(database, self.cfg / "rules.json", self.cfg / "dashboard", False, self.cfg)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+            try:
+                connection.request("POST", "/api/balances", json.dumps({"accounts": {"a": 550}}),
+                                   {"Content-Type": "application/json", "X-Finances": "1"})
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertTrue(json.loads(response.read())["ok"])
+            finally:
+                connection.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            worker.join(timeout=5)
+        balances = self.read("balances.json")
+        self.assertEqual(balances["source_by_account"]["a"], {"source": "you"})
+        self.assertEqual(balances["source_by_account"]["b"], {"source": "SimpleFIN", "identity": "other"})
+        self.assertEqual(balances["remap_warnings"], {"b": "Confirm B"})
 
     def test_legacy_card_balance_is_not_deleted_without_provenance(self):
         self.write("cards.json", {"cards": [{"account_id": "a", "balance": 200, "purchase_apr": 25}]})

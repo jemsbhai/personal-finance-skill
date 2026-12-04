@@ -30,7 +30,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from . import db
-from .importer import MATCH_DAYS, recategorize, take_match
+from .importer import MATCH_DAYS, recategorize, remember_corrected_csv_identity, take_match
 from .parsers import _fidelity_kind, mcc_category
 
 ACCESS_FILE = "simplefin_access"            # data/: POSIX mode 0600 or Windows user-scoped DPAPI encryption
@@ -422,6 +422,7 @@ def _remap_history(conn, identity: str, target: str) -> None:
             conn.execute("UPDATE transactions SET (date, amount_cents) = "
                          "(SELECT date, amount_cents FROM transactions WHERE id = ?) WHERE id = ?",
                          (row["id"], original_id))
+            remember_corrected_csv_identity(conn, original_id)
             conn.execute("DELETE FROM transactions WHERE id = ? AND NOT EXISTS "
                          "(SELECT 1 FROM transaction_sources WHERE transaction_id = ?)", (row["id"], row["id"]))
             continue
@@ -480,6 +481,7 @@ def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None
             if (stored["source_file"] or "").startswith("simplefin:"):
                 conn.execute("UPDATE transactions SET date = ?, description = ?, amount_cents = ?, merchant_hint = ?, bank_category = ? WHERE id = ?",
                              (t["date"], t["description"], t["amount_cents"] * sign, t.get("payee"), t.get("category"), stored["id"]))
+            remember_corrected_csv_identity(conn, stored["id"])
             paired += 1
             continue
         matched = take_match(pool, t["amount_cents"] * sign, date.fromisoformat(t["date"]), t["description"], t.get("payee"), account_type)
@@ -531,7 +533,8 @@ def _invalidate_previous_balances(balances: dict, cards: dict, pairs: list[tuple
             if card.get("balance_source") == "SimpleFIN" and card.get("balance_identity") == identity:
                 card.update(balance=None, as_of=None, balance_as_of_time=None, balance_reconfirmation_required=True)
                 card.pop("balance_identity", None)
-                warnings.pop(previous, None)
+                warnings[previous] = (f"{previous}: the previous synced card balance belonged to the rematched account and was cleared. "
+                                      "This card's balance is unknown; reconnect it correctly or verify its balance before relying on debt totals.")
             elif not card.get("balance_identity") and card.get("balance_source") != "you":
                 warnings[previous] = message
 
