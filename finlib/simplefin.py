@@ -409,6 +409,22 @@ def _remap_history(conn, identity: str, target: str) -> None:
                         "WHERE s.source_type = 'simplefin' AND s.account_identity = ? AND t.account_id != ?",
                         (identity, target)).fetchall()
     for row in rows:
+        linked = conn.execute("SELECT DISTINCT t.id FROM source_matches m "
+                              "JOIN transaction_sources csv ON csv.source_uid = m.csv_source_uid "
+                              "JOIN transactions t ON t.id = csv.transaction_id "
+                              "WHERE m.bank_source_uid = ? AND t.account_id = ?",
+                              (row["source_uid"], target)).fetchall()
+        if len(linked) == 1:
+            original_id = linked[0]["id"]
+            conn.execute("UPDATE transaction_sources SET transaction_id = ? WHERE source_uid = ?", (original_id, row["source_uid"]))
+            # The latest bank amount/date are authoritative even if the bank's
+            # current fetch no longer includes this older transaction.
+            conn.execute("UPDATE transactions SET (date, amount_cents) = "
+                         "(SELECT date, amount_cents FROM transactions WHERE id = ?) WHERE id = ?",
+                         (row["id"], original_id))
+            conn.execute("DELETE FROM transactions WHERE id = ? AND NOT EXISTS "
+                         "(SELECT 1 FROM transaction_sources WHERE transaction_id = ?)", (row["id"], row["id"]))
+            continue
         shared = conn.execute("SELECT 1 FROM transaction_sources WHERE transaction_id = ? AND source_type = 'csv'",
                               (row["id"],)).fetchone()
         if shared:
@@ -457,8 +473,10 @@ def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None
                 conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'simplefin', ?)", (source_uid, stored["id"], identity))
                 conn.execute("UPDATE transactions SET account_id = ? WHERE id = ?", (my_id, stored["id"]))
         if stored:
-            # Provider corrections must not be lost to INSERT OR IGNORE. Keep CSV
-            # descriptions when two sources were reconciled into that CSV row.
+            # Keep a CSV's useful description, but never ignore the provider's
+            # corrected date or amount merely because the row began in a CSV.
+            conn.execute("UPDATE transactions SET date = ?, amount_cents = ? WHERE id = ?",
+                         (t["date"], t["amount_cents"] * sign, stored["id"]))
             if (stored["source_file"] or "").startswith("simplefin:"):
                 conn.execute("UPDATE transactions SET date = ?, description = ?, amount_cents = ?, merchant_hint = ?, bank_category = ? WHERE id = ?",
                              (t["date"], t["description"], t["amount_cents"] * sign, t.get("payee"), t.get("category"), stored["id"]))
@@ -467,6 +485,9 @@ def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None
         matched = take_match(pool, t["amount_cents"] * sign, date.fromisoformat(t["date"]), t["description"], t.get("payee"), account_type)
         if matched:
             conn.execute("INSERT INTO transaction_sources VALUES(?, ?, 'simplefin', ?)", (source_uid, matched["id"], identity))
+            conn.execute("INSERT OR IGNORE INTO source_matches(bank_source_uid, csv_source_uid) "
+                         "SELECT ?, source_uid FROM transaction_sources WHERE transaction_id = ? AND source_type = 'csv'",
+                         (source_uid, matched["id"]))
             paired += 1
             continue
         cur = conn.execute(
@@ -482,11 +503,50 @@ def import_account(conn, my_id: str, acct: dict, entry: dict, today: date | None
     return {"added": added, "already_here": paired}
 
 
+def _invalidate_previous_balances(balances: dict, cards: dict, pairs: list[tuple[dict, dict, dict]]) -> None:
+    """A remap invalidates only balances known to belong to that provider account."""
+    sources = balances.setdefault("source_by_account", {})
+    warnings = balances.setdefault("remap_warnings", {})
+    by_card = {card.get("account_id"): card for card in cards.get("cards", [])}
+    for sf, mine, entry in pairs:
+        previous = entry.pop("previous_account", None)
+        if not previous or previous == mine["id"]:
+            continue
+        identity = _identity(sf)
+        origin = sources.get(previous) or {}
+        message = (f"{previous}: the saved balance may belong to the bank account that was rematched. "
+                   "Confirm a current balance in Settings before relying on account totals.")
+        if previous in balances.get("accounts", {}):
+            if origin.get("source") == "SimpleFIN" and origin.get("identity") == identity:
+                for key in ("accounts", "posted", "invested", "as_of_by_account", "source_by_account"):
+                    (balances.get(key) or {}).pop(previous, None)
+                balances["pending"] = [row for row in balances.get("pending") or [] if row.get("account_id") != previous]
+                warnings.pop(previous, None)
+            elif not origin:
+                # Legacy balances have no trustworthy account-level provenance.
+                # Preserve them, but retain a warning until explicitly confirmed.
+                warnings[previous] = message
+        card = by_card.get(previous)
+        if card and card.get("balance") is not None:
+            if card.get("balance_source") == "SimpleFIN" and card.get("balance_identity") == identity:
+                card.update(balance=None, as_of=None, balance_as_of_time=None, balance_reconfirmation_required=True)
+                card.pop("balance_identity", None)
+                warnings.pop(previous, None)
+            elif not card.get("balance_identity") and card.get("balance_source") != "you":
+                warnings[previous] = message
+
+
+def _remap_messages(config_dir: Path) -> list[dict]:
+    balances = _read_json(Path(config_dir) / "balances.json", {})
+    return [{"code": "account.remap", "msg": message} for message in (balances.get("remap_warnings") or {}).values()]
+
+
 def _apply_balances(config_dir: Path, pairs: list[tuple[dict, dict, dict]], today: date) -> None:
     """pairs: (SimpleFIN account, your account, map entry). Updates balances.json and cards.json."""
     balances = _read_json(Path(config_dir) / "balances.json", {})
     balances.setdefault("accounts", {})
     cards = _read_json(Path(config_dir) / "cards.json", {"cards": []})
+    _invalidate_previous_balances(balances, cards, pairs)
     by_card = {c.get("account_id"): c for c in cards.get("cards", [])}
     previous_time = balances.get("as_of_time") or balances.get("as_of")
     times = balances.setdefault("as_of_by_account", {})
@@ -499,6 +559,8 @@ def _apply_balances(config_dir: Path, pairs: list[tuple[dict, dict, dict]], toda
         raw = sf["balance_cents"]
         if raw is None:
             continue
+        identity = _identity(sf) if sf.get("source_identity") or sf.get("id") else entry.get("source_identity")
+        balances["remap_warnings"].pop(mine["id"], None)
         if mine.get("type") == "credit":
             card = by_card.get(mine["id"])
             if entry.get("balance_sign") not in (1, -1) and abs(raw) > 5000 and card and (card.get("balance") or 0) > 50:
@@ -508,10 +570,13 @@ def _apply_balances(config_dir: Path, pairs: list[tuple[dict, dict, dict]], toda
                 card.update(balance=round(owed / 100, 2),
                             as_of=sf["balance_date"][:10] if sf["balance_date"] else None,
                             balance_as_of_time=sf["balance_date"], balance_source="SimpleFIN")
+                card["balance_identity"] = identity
+                card.pop("balance_reconfirmation_required", None)
         else:
             use = sf["available_cents"] if mine.get("type") == "bank" and sf["available_cents"] is not None else raw
             balances.setdefault("accounts", {})[mine["id"]] = round(use / 100, 2)
             times[mine["id"]] = sf["balance_date"]
+            balances["source_by_account"][mine["id"]] = {"source": "SimpleFIN", "identity": identity}
             if mine.get("type") != "bank":
                 # an investment account: the total is what it's worth, "available" is the cash part that isn't invested
                 invested[mine["id"]] = {"name": sf["name"], "as_of_time": sf["balance_date"],
@@ -629,6 +694,7 @@ def sync(conn, data_dir: Path, config_dir: Path, rules_path: Path, *, force: boo
     db.set_meta(conn, "simplefin_last_sync", now.isoformat())
     if pairs:
         db.set_meta(conn, "simplefin_synced_once", "1")
+    messages += _remap_messages(config_dir)
     summary = {"skipped": False, "added": sum(r["added"] for r in results), "already_here": sum(r["already_here"] for r in results),
                "accounts": len(pairs), "unmatched": unmatched, "messages": messages, "at": now.isoformat()}
     db.set_meta(conn, "simplefin_last_result", json.dumps(summary))
@@ -652,7 +718,7 @@ def status(conn, data_dir: Path, config_dir: Path) -> dict:
     stale = bool(connected and (not last or datetime.now() - datetime.fromisoformat(last) > AUTO_AFTER))
     return {"connected": connected, "last_sync": last, "stale": stale, "accounts": accounts,
             "needs_matching": sum(1 for a in accounts if a["account"] is None),
-            "messages": [m if isinstance(m, dict) else {"code": "", "msg": str(m)} for m in snap.get("messages", [])],
+            "messages": [m if isinstance(m, dict) else {"code": "", "msg": str(m)} for m in snap.get("messages", [])] + _remap_messages(config_dir),
             "last_result": result, "bridge_url": BRIDGE_URL,
             "choices": [{"id": m["id"], "name": m["name"]} for m in my_accounts(config_dir)]}
 
@@ -673,6 +739,8 @@ def set_matches(config_dir: Path, choices: dict[str, str]) -> None:
                 key = matches[0]
         entry = mapping.setdefault(key, {})
         if entry.get("account") != target:
+            if entry.get("account") not in (None, "skip") and target != "skip":
+                entry.setdefault("previous_account", entry["account"])
             entry.pop("amount_sign", None)
             entry.pop("balance_sign", None)
         entry["account"] = target

@@ -119,6 +119,8 @@ For a generic credit-card CSV with one amount column, the program can infer the 
 
 Correcting a bank-account match moves history with a recorded provider identity on the next sync, including older rows outside the fetch window. If a transaction also came from a CSV in the old account, that independent CSV row is retained. Existing mapping keys and fetched transactions are upgraded automatically when their provider identity is unambiguous; colliding legacy account IDs must be matched again. Rows imported by older versions outside the current bank fetch window have no recorded provider identity and cannot be reassigned automatically.
 
+Balances now record which bank-feed account supplied them. After a remap, an old destination balance is cleared only when that identity positively matches; manual balances and balances from other feeds are preserved. Legacy balances without that evidence remain visible with a persistent warning to reconfirm them. A cleared card balance becomes unknown without removing its rate or payment settings. Provider corrections update transaction dates and amounts even when the transaction was also imported from a CSV, and remapping back rejoins an established CSV match.
+
 With CSV files only, type your bank balances into `config/balances.json` and update them on the Settings page. Bank sync does this for you.
 
 ## Set up config/

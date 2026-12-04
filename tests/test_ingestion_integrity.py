@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from finlib import db, importer, simplefin
 from finlib.parsers import RawTxn, UnknownFormat, parse_file, parse_money
@@ -76,6 +77,14 @@ class IngestionIntegrity(unittest.TestCase):
         self.sync([bank_tx("one", "2026-12-02", "Corrected Coffee Shop", -600)])
         self.assertEqual(self.rows(), [{"account_id": "a", "description": "Corrected Coffee Shop", "amount_cents": -600}])
 
+    def test_bank_correction_updates_amount_and_date_on_csv_linked_row(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")])
+        self.sync([bank_tx("one", "2026-12-02", "Corrected Coffee Shop", -600)])
+        row = self.conn.execute("SELECT date, amount_cents FROM transactions").fetchone()
+        self.assertEqual(tuple(row), ("2026-12-02", -600))
+        self.assertEqual(len(self.rows()), 1)
+
     def test_remapping_moves_history_outside_current_fetch_window(self):
         self.sync([bank_tx("old", "2026-01-01"), bank_tx("new")])
         self.sync([bank_tx("new")], account="b")
@@ -91,6 +100,23 @@ class IngestionIntegrity(unittest.TestCase):
     def test_remapping_a_bank_row_later_linked_to_csv_does_not_conflict(self):
         self.sync([bank_tx("one")])
         self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")], account="b")
+        self.assertEqual([row["account_id"] for row in self.rows()], ["a", "b"])
+
+    def test_remapping_shared_history_away_and_back_rejoins_original_csv(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")])
+        for _ in range(2):
+            self.sync([bank_tx("one")], account="b")
+            self.sync([bank_tx("one")], account="a")
+            self.assertEqual(self.rows(), [{"account_id": "a", "description": "Coffee Shop", "amount_cents": -500}])
+
+    def test_remap_round_trip_preserves_independent_csv_in_both_accounts(self):
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)])
+        self.sync([bank_tx("one")])
+        self.sync([bank_tx("one")], account="b")
+        self.csv([RawTxn("2026-12-01", "Coffee Shop", -500)], account="b")
+        self.sync([bank_tx("one")], account="a")
         self.sync([bank_tx("one")], account="b")
         self.assertEqual([row["account_id"] for row in self.rows()], ["a", "b"])
 
@@ -187,6 +213,12 @@ class CsvValidation(unittest.TestCase):
         _, rows = parse_file(path, "credit", amount_sign=1)
         self.assertEqual([row.amount_cents for row in rows], [1200, 2000])
 
+    def test_merchant_payment_word_is_not_evidence_of_card_repayment(self):
+        for description in ("HOSPITAL PAYMENT", "INSURANCE AUTOPAY", "AUTOMATIC PAYMENT TO MERCHANT"):
+            path = self.file(f"Date,Description,Amount\n2026-12-01,{description},100.00\n2026-12-02,GROCERY,50.00\n")
+            with self.subTest(description=description), self.assertRaisesRegex(UnknownFormat, "amount sign is ambiguous"):
+                parse_file(path, "credit")
+
     def test_explicit_positive_purchase_convention(self):
         path = self.file("Date,Description,Amount\n2026-12-01,Merchant,12.00\n")
         self.assertEqual(parse_file(path, "credit", amount_sign=-1)[1][0].amount_cents, -1200)
@@ -225,6 +257,91 @@ class CsvValidation(unittest.TestCase):
             self.assertEqual([row["added"] for row in result], [1, 1])
             again = importer.import_inbox(conn, self.root / "inbox", config, self.root / "rules.json")
             self.assertTrue(all(row["status"] == "already imported" for row in again))
+
+
+class BalanceRemapSafety(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.cfg = Path(self.temp.name)
+        self.accounts = [{"id": key, "name": key.upper(), "type": "bank", "folder": key} for key in ("a", "b", "c")]
+        self.write("accounts.json", {"accounts": self.accounts})
+        self.write("cards.json", {"cards": []})
+        self.write("balances.json", {"accounts": {}})
+        self.sf = bank_account([], source_identity="sf:test", balance_cents=100000,
+                               available_cents=100000, balance_date="2026-12-03T09:00:00", pending=[])
+
+    def write(self, name, value):
+        (self.cfg / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def read(self, name):
+        return json.loads((self.cfg / name).read_text(encoding="utf-8"))
+
+    def apply(self, target, entry):
+        simplefin._apply_balances(self.cfg, [(self.sf, next(a for a in self.accounts if a["id"] == target), entry)], TODAY)
+
+    def test_provenance_matched_old_balance_is_invalidated_on_remap(self):
+        self.apply("a", {})
+        self.apply("b", {"previous_account": "a"})
+        balances = self.read("balances.json")
+        self.assertEqual(balances["accounts"], {"b": 1000})
+        self.assertEqual(balances["source_by_account"], {"b": {"source": "SimpleFIN", "identity": "sf:test"}})
+        self.assertEqual(balances["remap_warnings"], {})
+
+    def test_manual_and_other_provider_balances_survive_remap(self):
+        for origin in ({"source": "you"}, {"source": "SimpleFIN", "identity": "different-provider"}):
+            with self.subTest(origin=origin):
+                self.write("balances.json", {"accounts": {"a": 500}, "source_by_account": {"a": origin}})
+                self.apply("b", {"previous_account": "a"})
+                balances = self.read("balances.json")
+                self.assertEqual(balances["accounts"], {"a": 500, "b": 1000})
+                self.assertEqual(balances["remap_warnings"], {})
+
+    def test_legacy_balance_is_preserved_with_persistent_status_warning(self):
+        self.write("balances.json", {"accounts": {"a": 500}})
+        self.apply("b", {"previous_account": "a"})
+        self.apply("b", {})
+        balances = self.read("balances.json")
+        self.assertEqual(balances["accounts"]["a"], 500)
+        self.assertIn("Confirm a current balance", balances["remap_warnings"]["a"])
+        with closing(db.connect(":memory:")) as conn:
+            status = simplefin.status(conn, self.cfg / "data", self.cfg)
+        self.assertTrue(any(message["code"] == "account.remap" for message in status["messages"]))
+
+    def test_known_old_card_balance_is_invalidated_without_deleting_terms(self):
+        self.accounts = [{"id": key, "name": key.upper(), "type": "credit", "folder": key} for key in ("a", "b")]
+        self.write("accounts.json", {"accounts": self.accounts})
+        self.write("cards.json", {"cards": [{"account_id": key, "balance": 200, "purchase_apr": 25} for key in ("a", "b")]})
+        self.apply("a", {})
+        self.apply("b", {"previous_account": "a"})
+        old, current = self.read("cards.json")["cards"]
+        self.assertIsNone(old["balance"])
+        self.assertEqual(old["purchase_apr"], 25)
+        self.assertTrue(old["balance_reconfirmation_required"])
+        self.assertEqual(current["balance_identity"], "sf:test")
+        self.assertEqual(current["balance"], 1000)
+
+    def test_legacy_card_balance_is_not_deleted_without_provenance(self):
+        self.write("cards.json", {"cards": [{"account_id": "a", "balance": 200, "purchase_apr": 25}]})
+        self.apply("b", {"previous_account": "a"})
+        self.assertEqual(self.read("cards.json")["cards"][0]["balance"], 200)
+        self.assertIn("a", self.read("balances.json")["remap_warnings"])
+
+    def test_repeated_mapping_edits_keep_original_previous_destination(self):
+        simplefin.save_map(self.cfg, {"remote-a": {"account": "a"}})
+        simplefin.set_matches(self.cfg, {"remote-a": "b"})
+        simplefin.set_matches(self.cfg, {"remote-a": "c"})
+        self.assertEqual(simplefin.load_map(self.cfg)["remote-a"]["previous_account"], "a")
+
+    def test_sync_result_surfaces_legacy_remap_warning(self):
+        self.write("balances.json", {"accounts": {"a": 500}})
+        simplefin.save_map(self.cfg, {"remote-a": {"account": "b", "previous_account": "a"}})
+        payload = {"accounts": [{"id": "remote-a", "conn_id": "connection", "name": "Checking", "currency": "USD",
+                                 "balance": "1000", "balance-date": 1796256000, "transactions": []}]}
+        with closing(db.connect(":memory:")) as conn, patch.object(simplefin, "load_access", return_value="synthetic-offline-access"):
+            result = simplefin.sync(conn, self.cfg / "data", self.cfg, self.cfg / "rules.json", today=TODAY,
+                                    fetcher=lambda *args: payload)
+        self.assertTrue(any(message["code"] == "account.remap" for message in result["messages"]))
 
 
 if __name__ == "__main__":
