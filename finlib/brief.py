@@ -75,8 +75,17 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
         return f"{name} ({a.get('institution', '')} ...{last4.group(0)})" if full and last4 else name
 
     out: list[str] = [f"MONEY CHECK for {today:%A}, {today:%b} {today.day}, {today.year}", ""]
-    for warning in dict.fromkeys([*(h.get("warnings") or []), *((h.get("projection") or {}).get("warnings") or [])]):
-        out.append(f"WARNING: {warning}")
+    shown_warnings = set()
+
+    def append_warnings(warnings):
+        for warning in warnings:
+            if warning not in shown_warnings:
+                out.append(f"WARNING: {warning}")
+                shown_warnings.add(warning)
+
+    quality = h.get("data_quality") or {}
+    append_warnings([*(quality.get("warnings") or []), *(h.get("warnings") or []),
+                     *((h.get("projection") or {}).get("warnings") or [])])
 
     # ---- how fresh the numbers are
     bal = h["balances"]

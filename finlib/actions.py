@@ -270,6 +270,10 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
                 order=50)
 
     # ------------------------------------------------------------------ spending and subscriptions
+    legacy_counts = defaultdict(int)
+    for stream in streams:
+        for key in set(stream.get("legacy_keys", [])):
+            legacy_counts[key] += 1
     live = [s for s in streams if not s["stopped"] and not s["possible"] and s.get("status") not in ("canceled", "ignore")]
     for s in live:
         if s.get("status") != "cancel":
@@ -282,6 +286,7 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
             to(f"cancel {short_bill(s['name'])}" + (f" before {nice(nd)}" if nd else "")),
             f"You marked it to cancel. It charges {money(s['typical_cents'], True)} {s['cadence'].lower()}. {guide.get('how', '')}",
             kind="cancel", due=(nd - timedelta(days=1)) if nd else None,
+            legacy_ids=[f"cancel:{key}" for key in s.get("legacy_keys", []) if legacy_counts[key] == 1],
             link={"label": "Open the cancel page", "url": guide["url"]} if guide.get("url") else link_for(s["accounts"][0]), order=10)
 
     undecided = [s for s in live if s.get("status") == "review" and s.get("group") != "Bills"
@@ -377,6 +382,18 @@ def fill_name(text: str, name: str = "") -> str:
     return re.sub(r",?\s*\{name\}", "", text)
 
 
+def saved_value(action: dict, values: dict):
+    """Read a saved choice by current ID, then by an unambiguous legacy ID.
+
+    Keep the original record ID so Undo can remove the record the user saved.
+    An explicit current-ID entry always wins, including an expired snooze.
+    """
+    for key in [action["id"], *action.get("legacy_ids", [])]:
+        if key in values:
+            return values[key]
+    return None
+
+
 def apply_changes(acts: list[dict], changes: dict | None, name: str = "") -> list[dict]:
     """Your own wording, dates and buttons for Today items, from config/today.json ({"items": {id: {...}}}),
     for example a phone call in place of a cancel page. A change applies only while the dashboard itself
@@ -386,7 +403,7 @@ def apply_changes(acts: list[dict], changes: dict | None, name: str = "") -> lis
     name = (name or "").strip()
     items = (changes or {}).get("items") or {}
     for a in acts:
-        change = items.get(a["id"])
+        change = saved_value(a, items)
         if not isinstance(change, dict):
             continue
         for key, value in change.items():

@@ -116,8 +116,14 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
         def hidden_now(st):
             return st["status"] == "done" or (st["until"] or "") > today.isoformat()
 
-        money_health["actions"] = [x for x in todo if not (x["id"] in done and hidden_now(done[x["id"]]))]
-        recent = sorted((r for r in done.values() if hidden_now(r)), key=lambda r: r["updated_at"], reverse=True)[:12]
+        saved_actions = {x["id"]: actions.saved_value(x, done) for x in todo}
+        money_health["actions"] = [x for x in todo if not (saved_actions[x["id"]] and hidden_now(saved_actions[x["id"]]))]
+        # A newer per-account choice supersedes old merchant-wide marks. Do not
+        # show the superseded mark as a second hidden action or Undo target.
+        superseded = {key for x in todo for key in x.get("legacy_ids", [])
+                      if key in done and done[key] is not saved_actions[x["id"]]}
+        recent = sorted((r for key, r in done.items() if key not in superseded and hidden_now(r)),
+                        key=lambda r: r["updated_at"], reverse=True)[:12]
         money_health["actions_hidden"] = [{"id": r["id"], "status": r["status"], "title": r["info"].get("title") or r["id"]}
                                           for r in recent]
         money_health["nicknames"] = nick

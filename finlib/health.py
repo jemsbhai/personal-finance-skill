@@ -64,7 +64,7 @@ def paychecks(txns: list[dict], today: date) -> dict | None:
     for group in groups.values():
         items = sorted(group, key=lambda t: t["date"])
         dates = [_d(t["date"]) for t in items[-8:]]
-        semi = _semimonthly_days(dates)
+        semi = _semimonthly_days(dates, today)
         cad = ("Twice a month", 16, 2) if semi else recurring.cadence_of(dates)
         if not cad or cad[0] not in ("Weekly", "Every 2 weeks", "Monthly", "Twice a month"):
             continue
@@ -95,10 +95,23 @@ def paychecks(txns: list[dict], today: date) -> dict | None:
     }
 
 
-def _semimonthly_days(dates: list[date]) -> list[int]:
+def _semimonthly_days(dates: list[date], today: date) -> list[int]:
     """Recognize two calendar dates a month; 31 represents the last day of short months."""
+    if not dates:
+        return []
+    # The rolling sample can start halfway through a month, and the current month
+    # has not finished yet. Neither boundary can tell us how many paydays a full
+    # month contains. Keep incomplete *interior* months in the denominator.
+    first_month = min(dates).replace(day=1)
+    current_month = today.replace(day=1)
     by_month: dict[tuple[int, int], list[int]] = defaultdict(list)
+    month = _add_months(first_month, 1)
+    while month < current_month:
+        by_month[month.year, month.month] = []
+        month = _add_months(month, 1)
     for d in sorted(set(dates)):
+        if not first_month < d.replace(day=1) < current_month:
+            continue
         by_month[d.year, d.month].append(31 if d.day == calendar.monthrange(d.year, d.month)[1] else d.day)
     pairs = [tuple(days) for days in by_month.values() if len(days) == 2]
     if len(pairs) < 2:
@@ -483,8 +496,11 @@ def compute(txns: list[dict], streams: list[dict], accounts_list: list[dict], ca
         (t["merchant_key"] for t in txns if t["kind"] == "income" and t["merchant"] == pay["source"]), None))
     cards = card_table(cards_cfg, txns, today)
     for c in cards:
-        if c["balance_cents"] > 0 and c["interest_history_limited"]:
-            warnings.append(f"{c['name']}: only {c['interest_observations']} recent interest statements observed; interest estimates have limited history.")
+        if c["balance_cents"] > 0 and c["apr"] is None:
+            if c["interest_observations"]:
+                warnings.append(f"{c['name']}: only {c['interest_observations']} recent interest statements observed; enter the APR for a payoff estimate.")
+            else:
+                warnings.append(f"{c['name']}: purchase APR is unknown; enter it for a payoff estimate.")
     bills = upcoming_bills(cards, streams, accounts, balances, pay, today, transfers=transfers)
 
     gross = round((profile.get("annual_gross_income") or 0) * 100)

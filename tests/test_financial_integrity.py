@@ -45,7 +45,7 @@ class EvidenceCoverage(unittest.TestCase):
     def test_missing_history_is_explicit(self):
         model = forecast.learn([], ACCOUNTS, [], {}, None, TODAY)
         self.assertEqual(model["days"], 0)
-        self.assertTrue(model["warnings"])
+        self.assertEqual(model["warnings"], [])  # A balance-only account has no spending model to warn about.
         self.assertEqual(forecast.habits(model), {})
 
     def test_monthly_budget_does_not_divide_one_month_by_three(self):
