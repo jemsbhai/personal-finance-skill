@@ -161,7 +161,8 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
     hab = (h.get("projection") or {}).get("habits") or {}
     if hab:
         out += ["", "== EVERYDAY SPENDING (debit card, Cash App, ATM; no bills or card payments) ==",
-                f"Usual: about {money(hab['usual_cents'])} a day, from the last {hab['weeks_learned']} weeks."]
+                f"Usual: about {money(hab['usual_cents'])} a day, from " +
+                (f"{hab['observed_days']} observed days." if hab.get("observed_days") is not None else f"the last {hab['weeks_learned']} weeks.")]
         if hab.get("before_cents") is not None:
             diff = hab["recent_cents"] - hab["before_cents"]
             trend = "about the same as" if abs(diff) * 10 < max(hab["before_cents"], 1) else f"{money(abs(diff))} a day {'LESS' if diff < 0 else 'MORE'} than"
