@@ -101,7 +101,10 @@
   // ---------- top
   function financialWarnings() {
     const h = state.data.health || {};
-    return [...new Set([...((h.data_quality || {}).warnings || []), ...(h.warnings || []), ...((h.projection || {}).warnings || [])])];
+    const quality = h.data_quality || {};
+    const warnings = [...new Set([...(quality.warnings || []), ...(h.warnings || []), ...((h.projection || {}).warnings || [])])];
+    if (quality.status === "unknown" && !warnings.length) warnings.push("Some financial information is unknown. Confirm it before relying on the forecast.");
+    return warnings;
   }
   function renderFinancialWarnings() {
     let box = $("financial-warnings");
@@ -225,11 +228,16 @@
     lvl.className = "health-level lvl-" + h.level;
     lvl.textContent = h.headline;
     const gap = dr.gap_month_cents;
-    $("hero-figure").replaceChildren(gap > 0 ? `−${whole(gap)}` : `+${whole(-gap)}`, el("span", { class: "unit", text: " a month" }));
-    $("hero-sub").textContent = gap > 0
-      ? `Over the last 6 months you spent about ${whole(dr.spend_month_cents)} a month and brought in about ${whole(dr.income_month_cents)}. ` +
+    const historyDays = (h.spending || {}).history_days;
+    const history = historyDays > 0 ? `Across ${historyDays} observed days before this month` : "From available transaction history";
+    $("hero-figure").replaceChildren(historyDays === 0 ? "Unknown" : gap > 0 ? `−${whole(gap)}` : `+${whole(-gap)}`,
+      el("span", { class: "unit", text: historyDays === 0 ? "" : " a month" }));
+    $("hero-sub").textContent = historyDays === 0
+      ? "No transaction history before the current month is available for this monthly income and spending estimate."
+      : gap > 0
+      ? `${history}, you spent about ${whole(dr.spend_month_cents)} a month and brought in about ${whole(dr.income_month_cents)}. ` +
         `If that keeps up, it adds up to about ${whole(gap * 12)} more debt or less savings in a year.`
-      : `Over the last 6 months you brought in about ${whole(dr.income_month_cents)} a month and spent about ${whole(dr.spend_month_cents)}.`;
+      : `${history}, you brought in about ${whole(dr.income_month_cents)} a month and spent about ${whole(dr.spend_month_cents)}.`;
 
     const p = h.income.pay, box = $("paydays");
     box.replaceChildren(el("h3", { text: "Next paydays" }));
@@ -240,17 +248,22 @@
         el("p", { class: "muted small", text: `${p.source}, ${p.cadence.toLowerCase()}, into ${shortAccount(p.account_id)}.` }),
         el("p", { class: "muted small", text: `Salary ${whole(h.income.gross_year_cents)} a year. Take-home about ${whole(p.per_month_cents)} a month from paychecks, plus about ${whole(h.income.other.per_month_cents)} a month from other deposits.` }));
     } else {
-      box.append(el("p", { class: "muted small", text: "No payroll deposits found yet." }));
+      box.append(el("p", { class: "muted small", text: "No current repeating payroll schedule could be verified." }));
     }
 
     const never = dr.never_paid_off;
+    const owing = (h.cards || []).filter(c => c.balance_cents > 0);
+    const unknown = owing.filter(c => !c.payoff || c.payoff.status === "unknown rate");
+    const payoffNote = [never.length ? never.join(", ") : "",
+      unknown.length ? `Payoff unknown for ${unknown.map(c => c.name).join(", ")}; confirm the rate and payment.` : ""].filter(Boolean).join(" ") ||
+      (owing.length ? "Every card with a balance has an estimated payoff time." : "No card balances to pay off.");
     const used = h.debt.limits_cents ? Math.round(h.debt.total_cents / h.debt.limits_cents * 100) : null;
     $("hero-tiles").replaceChildren(
       mini("Card debt", whole(dr.debt_cents), used != null ? `${used}% of your card limits` : "", used >= 90 ? "critical" : used >= 50 ? "serious" : null),
       mini("Interest", `${whole(dr.interest_month_cents)} a month`, `${whole(h.debt.interest_fees_12m_cents)} in interest and fees this year`),
       mini("Cash in the bank", whole(dr.cash_cents), dr.spend_month_cents ? `About ${(dr.cash_cents / dr.spend_month_cents).toFixed(1)} months of spending` : ""),
       mini("Due in the next 14 days", whole(dr.due_14_days_cents), "Card payments and bills from bank accounts"),
-      mini("Never paid off at today's payments", String(never.length), never.length ? never.join(", ") : "Every card has a payoff date", never.length ? "critical" : "ok"));
+      mini("Never paid off at today's payments", String(never.length), payoffNote, never.length ? "critical" : unknown.length ? "warning" : "ok"));
 
     const net = h.monthly.map((m, i) => monthPoint(m, i, m.net_cents, { detail: `came in ${money(m.income_cents)}, spent ${money(m.spend_cents)}` }));
     window.Charts.diverging($("net-chart"), net);
@@ -529,7 +542,9 @@
       tile("Bills", "−" + money(b.bills_cents), "rent, utilities, phone, insurance"),
       tile("Card payments", "−" + money(b.card_payments_cents), "the payments set up now"),
       tile("Left for everything else", signedMoney(b.room_cents), b.room_cents < 0 ? "short before any spending" : "a month", b.room_cents < 0));
-    $("budget-note").textContent = `You usually spend about ${whole(b.usual_total_cents)} a month on the categories below (average of the last ${b.months} full months).` +
+    const history = b.history_days > 0 ? `estimate from ${b.history_days} observed days before this month` : "observed transaction history";
+    $("budget-note").textContent = (b.history_days === 0 ? "There is not enough earlier transaction history to estimate usual monthly spending." :
+      `You usually spend about ${whole(b.usual_total_cents)} a month on the categories below (${history}).`) +
       (other && other.per_month_cents > 10000 ? ` Other deposits have averaged about ${whole(other.per_month_cents)} a month over the last year; they aren't counted because they don't come on a schedule.` : "");
 
     const edits = state.budgetEdits;
