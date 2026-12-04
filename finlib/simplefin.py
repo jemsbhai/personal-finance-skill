@@ -2,7 +2,7 @@
 
 How it works
   1. You link your banks on SimpleFIN's site and create a one-time "setup token".
-  2. connect() trades that token for an "access URL" and stores it in data/simplefin_access (owner-only file).
+  2. connect() trades that token for an "access URL" and protects it in data/simplefin_access.
   3. sync() asks SimpleFIN for recent transactions and balances and files them into the same database
      the CSV imports use, skipping anything a CSV already brought in.
 
@@ -33,7 +33,7 @@ from . import db
 from .importer import MATCH_DAYS, recategorize, take_match
 from .parsers import _fidelity_kind, mcc_category
 
-ACCESS_FILE = "simplefin_access"            # data/: the secret access URL, chmod 600
+ACCESS_FILE = "simplefin_access"            # data/: POSIX mode 0600 or Windows user-scoped DPAPI encryption
 SNAPSHOT_FILE = "simplefin_accounts.json"   # data/: accounts and messages from the last fetch (no secrets)
 MAP_FILE = "simplefin_map.json"             # config/: which SimpleFIN account is which of yours
 SYNC_DAYS = 40                               # SimpleFIN recommends 45 days or fewer per request
@@ -146,17 +146,19 @@ def is_connected(data_dir: Path) -> bool:
 
 
 def save_access(data_dir: Path, access_url: str) -> None:
-    path = access_path(data_dir)
-    os.makedirs(path.parent, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(access_url.strip() + "\n")
-    os.chmod(path, 0o600)
+    from .credentials import save_secret
+    try:
+        save_secret(access_path(data_dir), access_url)
+    except OSError:
+        raise SimpleFinError("The connection could not be stored securely. Check this account's file permissions and try again.") from None
 
 
 def load_access(data_dir: Path) -> str | None:
-    path = access_path(data_dir)
-    return path.read_text().strip() if path.is_file() else None
+    from .credentials import load_secret
+    try:
+        return load_secret(access_path(data_dir))
+    except OSError:
+        raise SimpleFinError("The stored connection could not be unlocked. Connect again using this computer account.") from None
 
 
 def disconnect(data_dir: Path) -> None:

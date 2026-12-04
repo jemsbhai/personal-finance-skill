@@ -342,5 +342,5 @@ def write_prep(data: dict, path: Path, today: date | None = None) -> Path:
             "When you have the proposal, put each card's new rate and payment in config/cards.json so the dashboard uses the real numbers.", "",
             "## Sources", "", *[f"- {s}" for s in sources(cards)]]
     os.makedirs(path.parent, exist_ok=True)
-    path.write_text("\n".join(out) + "\n")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
     return path

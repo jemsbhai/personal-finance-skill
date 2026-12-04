@@ -393,7 +393,7 @@ class CounselingPrep(unittest.TestCase):
                               {"name": "Xfinity", "status": "review", "stopped": False, "possible": False, "typical_cents": 9000,
                                "cadence": "Monthly", "charges": [{"date": "2026-11-12", "amount_cents": 9000, "account_id": "apple-card"}]}]}
         with tempfile.TemporaryDirectory() as tmp:
-            text = counseling.write_prep(data, Path(tmp) / counseling.FILE, date(2026, 12, 2)).read_text()
+            text = counseling.write_prep(data, Path(tmp) / counseling.FILE, date(2026, 12, 2)).read_text(encoding="utf-8")
         self.assertIn("You owe **$15,000** on 2 cards", text)                     # the paid-off card is left out
         self.assertIn("| Capital One", text.replace("capone-1111", "Capital One"))
         self.assertIn("| Already cancelled or paid off since then | +$15 |", text)   # Netflix: $45.00 over three months
@@ -407,7 +407,7 @@ class CounselingPrep(unittest.TestCase):
             data = {"health": {"cards": cards, "debt": {"monthly_interest_cents": 10000}, "income": {"gross_year_cents": 6000000, "pay": None}},
                     "transactions": [], "accounts": [], "recurring": []}
             with tempfile.TemporaryDirectory() as tmp:
-                return counseling.write_prep(data, Path(tmp) / counseling.FILE, date(2026, 12, 2)).read_text()
+                return counseling.write_prep(data, Path(tmp) / counseling.FILE, date(2026, 12, 2)).read_text(encoding="utf-8")
         plain = sheet([self.card("wf-card", 500000, 22.0)])
         for absent in ("Apple", "Goldman", "usiness card", "over its limit", "past due"):
             self.assertNotIn(absent, plain)
@@ -739,9 +739,15 @@ class BankSync(unittest.TestCase):
             with self.assertRaises(simplefin.SimpleFinError):
                 simplefin.claim(token)
 
-    def test_access_file_is_owner_only(self):
-        mode = stat.S_IMODE(os.stat(simplefin.access_path(self.data)).st_mode)
-        self.assertEqual(mode, 0o600)
+    def test_access_file_is_protected(self):
+        path = simplefin.access_path(self.data)
+        if os.name == "nt":
+            from finlib.credentials import WINDOWS_PREFIX
+            self.assertTrue(path.read_bytes().startswith(WINDOWS_PREFIX))
+            self.assertNotIn(b"user:secret", path.read_bytes())
+            self.assertEqual(simplefin.load_access(self.data), "https://user:secret@bridge.simplefin.org/simplefin")
+        else:
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_suggest_matches_by_last4_and_skips_the_account_never_to_import(self):
         accounts, messages = simplefin.normalize(self.payload())

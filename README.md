@@ -44,7 +44,7 @@ The `reports/` folder is private, like your data. A to-do item gets an "Open" bu
 - A web browser.
 - Nothing to install. The program uses only what comes with Python.
 
-It was written and tested on macOS. Linux should behave the same. Windows has not been tested.
+The automated test workflow covers Windows, macOS and Linux. On Windows, use `py` (or `python`) wherever the examples say `python3`.
 
 ## A quick look with demo data
 
@@ -95,7 +95,7 @@ What it does not do: SimpleFIN has no interest rates, credit limits, due dates o
 
 Only USD accounts are supported. Matching a non-USD account stops the sync with an explanation; choose **Don't import** for that account. Amounts are never silently converted to dollars.
 
-Where the connection is stored: `data/simplefin_access`, a file only your own user account on this computer can read. **Treat that file like a password.** Never share it, print it or commit it. Your account matches are in `config/simplefin_map.json`.
+Where the connection is stored: `data/simplefin_access`. On macOS and Linux the file is restricted to its owner (mode 0600). On Windows its contents are encrypted with the current Windows user's DPAPI keys; older plaintext connections are upgraded when loaded. Moving a Windows connection to another account or computer may require connecting again. **Treat that file like a password.** Never share it, print it or commit it. Your account matches are in `config/simplefin_map.json`.
 
 To disconnect: Settings, **Manage accounts**, **Disconnect**, then **Yes, disconnect**. That deletes `data/simplefin_access` from this computer. To end access completely, also remove the app connection on SimpleFIN's website.
 
@@ -204,10 +204,12 @@ Two things to know before you do this:
 ## Running the tests
 
 ```
-python3 -m unittest tests.test_finlib
+python3 -m unittest discover -s tests -v
 ```
 
-The tests use made-up names and numbers and do not touch your data or the internet.
+The tests use made-up names and numbers and do not touch your data or any external service. HTTP tests run on an ephemeral loopback port. Windows tests exercise real user-scoped credential encryption; macOS and Linux tests verify owner-only file permissions. The original `python3 -m unittest tests.test_finlib` command also works.
+
+For the optional dashboard browser tests, install Node.js and run `npm ci`, `npx playwright install chromium`, then `npm run test:browser`. These development dependencies are not needed to run the application. The browser tests start their own synthetic dashboard and check draft preservation, failed saves and error recovery.
 
 ## Not financial advice
 

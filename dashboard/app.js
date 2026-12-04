@@ -12,8 +12,8 @@
     tab: (TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "today"),
     calMonth: null, calDay: null, calByDate: new Map(), calProj: new Map(), projAcct: "all", groupsOpen: { interest: false, spending: false }, todoAll: false, quadAll: false,
     editBalances: false, listsOpen: new Set(), autoSynced: false, acctRange: recall("acctRange", "payday"), acctOpen: recall("acctOpen", {}),
-    dayLimit: recall("dayLimit", ""), budgetEdits: {}, periodOpen: {}, subsView: recall("subsView", "cards"),
-    bank: { busy: false, note: "", noteIsError: false, manage: false, confirmDisconnect: false },
+    dayLimit: recall("dayLimit", ""), budgetEdits: {}, balanceEdits: {}, matchEdits: {}, periodOpen: {}, subsView: recall("subsView", "cards"),
+    bank: { busy: false, note: "", noteIsError: false, manage: false, confirmDisconnect: false, tokenDraft: "" },
     txSearch: "", txCategory: "all", txLimit: 100, expanded: new Set(), tables: new Set(),
   };
   const RANGES = [["30d", "Last 30 days"], ["3m", "Last 3 months"], ["12m", "Last 12 months"], ["all", "All"]];
@@ -70,12 +70,31 @@
     }
   }
 
-  async function post(path, body) {
+  function requestNote(message) {
+    $("request-status").textContent = message;
+    $("request-status").hidden = !message;
+  }
+
+  async function post(path, body, onSaved) {
     $("app").setAttribute("aria-busy", "true");
-    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Finances": "1" },
-      body: JSON.stringify(body) });
-    if (!res.ok) alert("That did not save: " + (await res.text()));
-    await load();
+    requestNote("");
+    try {
+      const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Finances": "1" },
+        body: JSON.stringify(body) });
+      const out = await res.json();
+      if (!res.ok || !out.ok) {
+        if (out.code === "invalid_config") await load();
+        throw new Error(out.error || "The dashboard could not save that change.");
+      }
+      if (onSaved) onSaved();
+      await load();
+      return true;
+    } catch (e) {
+      requestNote("That did not save: " + (e.message || "Check that the dashboard server is still running."));
+      return false;
+    } finally {
+      $("app").setAttribute("aria-busy", "false");
+    }
   }
   const decide = (key, status) => post("/api/status", { key, status });
 
@@ -265,6 +284,8 @@
 
   function renderToday() {
     const h = state.data.health, acts = h.actions || [];
+    const uncertain = h.data_quality ? h.data_quality.status === "unknown" :
+      !!((h.warnings || []).length || (h.projection && h.projection.warnings || []).length);
     const hr = new Date().getHours();
     const partOfDay = hr < 12 ? "morning" : hr < 18 ? "afternoon" : "evening";
     $("greet").textContent = h.first_name ? `Good ${partOfDay}, ${h.first_name}.` : `Good ${partOfDay}.`;   // "first_name" in config/profile.json is optional
@@ -277,7 +298,8 @@
       (nextPay ? ` Next paycheck ${weekday(nextPay)}: +${money(p.typical_cents)}.` : "");
     const list = $("actions"), TOP = 3;
     list.replaceChildren(...(now.length ? (state.todoAll ? now : now.slice(0, TOP)).map(a => actionCard(a))
-      : [el("div", { class: "action all-done" }, el("h3", { class: "act-title", text: "You're caught up on the urgent things." }))]));
+      : [el("div", { class: "action all-done" }, el("h3", { class: "act-title", text: uncertain
+        ? "Check your financial data before relying on today's figures." : "You're caught up on the urgent things." }))]));
     if (now.length > TOP) list.append(el("button", { class: "btn more-todo", text: state.todoAll ? "Show fewer" : `Show ${now.length - TOP} more`,
       attrs: { type: "button" }, on: { click: () => { state.todoAll = !state.todoAll; renderToday(); } } }));
     for (const [key, title] of GROUPS) {
@@ -421,13 +443,16 @@
         statusBadge(level, word)),
       el("p", { class: "avail-line", text: p.available_cents > 0
         ? `About ${money(p.per_day_cents)} a day for ${p.days} days.` + (usual ? ` You usually spend about ${whole(usual)} a day.` : "")
-        : `Everything scheduled takes ${money(-p.available_cents)} more than is in your accounts.` + (usual ? ` You usually spend about ${whole(usual)} a day on top.` : "") }),
+        : `Scheduled payments${p.reserved_cents ? " and reserved amounts" : ""} leave ${money(-p.available_cents)} uncovered.` + (usual ? ` You usually spend about ${whole(usual)} a day on top.` : "") }),
       el("p", { class: "muted small", text: `${money(p.starts_with_cents)} in your bank accounts` + (p.in_cents ? ` + ${money(p.in_cents)} coming in` : "") +
-        ` − ${money(p.out_cents)} scheduled to come out. Everyday spending comes out of what's left.` }));
+        ` − ${money(p.out_cents)} scheduled to come out` +
+        (p.reserved_cents ? ` − ${money(p.reserved_cents)} reserved for unconfirmed card payments` : "") +
+        ". Everyday spending comes out of what's left." }));
     $("avail-next").replaceChildren(...s.periods.slice(1).map(n => el("div", { class: "avail-then" },
       el("span", { class: "muted small", text: `${spanText(n)} (paycheck ${money(n.in_cents)})` }),
       el("strong", { class: n.available_cents < 0 ? "neg" : "", text: n.available_cents < 0 ? `${money(-n.available_cents)} short` : `${money(n.available_cents)} available` }),
-      el("span", { class: "muted small", text: n.available_cents > 0 ? `about ${money(n.per_day_cents)} a day` : "before any everyday spending" }))));
+      el("span", { class: "muted small", text: n.available_cents > 0 ? `about ${money(n.per_day_cents)} a day` : "before any everyday spending" }),
+      n.reserved_cents ? el("span", { class: "muted small", text: `${money(n.reserved_cents)} reserved for unconfirmed card payments` }) : null)));
   }
 
   // ---------- budget tab: each pay period in full, and a daily limit to try
@@ -435,7 +460,7 @@
     const s = state.data.health.spend;
     if (!s || !s.periods.length) return;
     const usual = s.usual_per_day_cents, limit = Number(state.dayLimit) > 0 ? Math.round(Number(state.dayLimit) * 100) : null;
-    $("spend-sub").textContent = "Each stretch between paychecks: the money it starts with, minus everything scheduled to come out of your bank accounts. What's left is for everyday spending.";
+    $("spend-sub").textContent = "Each stretch between paychecks: the money it starts with, minus scheduled withdrawals and any money reserved for unconfirmed card payments. What's left is for everyday spending.";
     $("periods").replaceChildren(...s.periods.map((p, n) => {
       const [level, word] = availLevel(p);
       const outs = p.items.filter(i => i.amount_cents < 0), ins = p.items.filter(i => i.amount_cents > 0);
@@ -454,7 +479,8 @@
         el("div", { class: "period-amount" + (p.available_cents < 0 ? " neg" : ""), text: signedMoney(p.available_cents) }),
         el("p", { class: "muted small", text: p.available_cents > 0 ? `available, about ${money(p.per_day_cents)} a day` : "nothing left for everyday spending" }),
         el("p", { class: "small period-math", text: (p.current ? `${money(p.starts_with_cents)} in your accounts` : `${money(p.in_cents)} ${ins.length > 1 ? "coming in" : "paycheck"}`) +
-          (p.current && p.in_cents ? ` + ${money(p.in_cents)} coming in` : "") + ` − ${money(p.out_cents)} scheduled` }),
+          (p.current && p.in_cents ? ` + ${money(p.in_cents)} coming in` : "") + ` − ${money(p.out_cents)} scheduled` +
+          (p.reserved_cents ? ` − ${money(p.reserved_cents)} reserved for unconfirmed card payments` : "") }),
         list,
         atUsual != null && usual ? el("p", { class: "small period-pace" }, el("span", { class: "muted", text: `At your usual ${whole(usual)} a day: ` }),
           el("strong", { class: atUsual < 0 ? "neg" : "", text: atUsual < 0 ? `${whole(-atUsual)} short` : `${whole(atUsual)} left` })) : null,
@@ -521,8 +547,10 @@
         const limits = {};
         for (const [cat, v] of Object.entries(edits)) limits[cat] = v === "" ? null : Number(v);
         if (Object.values(limits).some(v => v !== null && !(Number.isFinite(v) && v >= 0))) { alert("A limit has to be a number, 0 or more."); return; }
-        state.budgetEdits = {};
-        post("/api/budget", { limits });
+        const submitted = { ...edits };
+        post("/api/budget", { limits }, () => {
+          for (const [cat, value] of Object.entries(submitted)) if (state.budgetEdits[cat] === value) delete state.budgetEdits[cat];
+        });
       });
       $("budget-foot").replaceChildren(
         el("p", { class: "budget-sum" }, typed.length
@@ -638,14 +666,23 @@
     $("balances-sub").textContent = (h.balances.source === "SimpleFIN" ? `These came from your banks through SimpleFIN, as of ${fmtWhen(h.balances.as_of_time)}. `
       : `You typed these in on ${fmtDate(h.balances.as_of)}. `) + "Type new numbers if the bank's are behind. The next bank sync replaces them.";
     const form = el("form", { class: "bal-form" });
-    for (const [id, v] of entries) form.append(el("label", {}, cap(nickname(id)),
-      el("input", { attrs: { type: "number", step: "0.01", name: id, value: Number(v).toFixed(2), inputmode: "decimal" } })));
+    for (const [id, v] of entries) {
+      const input = el("input", { attrs: { type: "number", step: "0.01", name: id,
+        value: id in state.balanceEdits ? state.balanceEdits[id] : Number(v).toFixed(2), inputmode: "decimal" } });
+      input.addEventListener("input", () => { state.balanceEdits[id] = input.value; });
+      form.append(el("label", {}, cap(nickname(id)), input));
+    }
     form.append(el("button", { class: "btn primary", text: "Save balances", attrs: { type: "submit" } }));
     form.addEventListener("submit", ev => {
       ev.preventDefault();
       const accounts = {};
       for (const [id] of entries) { const raw = form.elements[id].value; if (raw !== "" && Number.isFinite(Number(raw))) accounts[id] = Number(raw); }
-      if (Object.keys(accounts).length) post("/api/balances", { accounts });
+      if (Object.keys(accounts).length) {
+        const submitted = { ...state.balanceEdits };
+        post("/api/balances", { accounts }, () => {
+          for (const [id, value] of Object.entries(submitted)) if (state.balanceEdits[id] === value) delete state.balanceEdits[id];
+        });
+      }
     });
     box.replaceChildren(form);
   }
@@ -655,7 +692,7 @@
     try {
       const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Finances": "1" }, body: JSON.stringify(body || {}) });
       const data = await res.json().catch(() => ({}));
-      return res.ok ? data : { error: data.error || "That didn't work. Try again." };
+      return res.ok && data.ok ? data : { error: data.error || "That didn't work. Try again." };
     } catch (e) {
       return { error: "Couldn't reach the dashboard. Is it still running?" };
     }
@@ -689,7 +726,8 @@
       const sel = el("select", { attrs: { "aria-label": `Which account is ${a.org} ${a.name}` } },
         el("option", { text: "Don't import", attrs: { value: "skip" } }),
         ...c.choices.map(m => el("option", { text: m.name, attrs: { value: m.id } })));
-      sel.value = a.account || a.suggested || "skip";
+      sel.value = state.matchEdits[a.id] || a.account || a.suggested || "skip";
+      sel.addEventListener("change", () => { state.matchEdits[a.id] = sel.value; });
       selects.set(a.id, sel);
       const bal = a.balance_cents == null ? "—" : (a.balance_cents < 0 ? "−" : "") + money(Math.abs(a.balance_cents));
       return el("tr", {}, el("td", { class: "name-cell" }, el("span", { text: a.name }), el("span", { class: "desc", text: a.org })),
@@ -698,10 +736,14 @@
     const save = el("button", { class: "btn primary", text: state.bank.busy ? "Syncing…" : "Save and sync", attrs: { type: "button" } });
     save.disabled = state.bank.busy;
     save.addEventListener("click", async () => {
+      if (state.bank.busy) return;
       const choices = {};
       for (const [id, sel] of selects) choices[id] = sel.value;
+      state.bank.busy = true; renderBank();
       const out = await bankPost("/api/match", { choices });
+      state.bank.busy = false;
       if (out.error) { bankNote(out.error, true); renderBank(); return; }
+      for (const [id, value] of Object.entries(choices)) if (state.matchEdits[id] === value) delete state.matchEdits[id];
       state.bank.manage = false;
       await syncNow(false);
       if (state.bank.noteIsError || !state.data.connection.last_sync) await load();
@@ -731,6 +773,8 @@
 
     if (!c.connected) {
       const input = el("input", { attrs: { type: "password", autocomplete: "off", spellcheck: "false", placeholder: "Paste the setup token here", "aria-label": "SimpleFIN setup token" } });
+      input.value = state.bank.tokenDraft;
+      input.addEventListener("input", () => { state.bank.tokenDraft = input.value; });
       const btn = el("button", { class: "btn primary", text: state.bank.busy ? "Connecting…" : "Connect", attrs: { type: "submit" } });
       btn.disabled = state.bank.busy;
       const form = el("form", { class: "bank-form" }, input, btn);
@@ -738,6 +782,7 @@
         ev.preventDefault();
         const token = input.value.trim();
         if (!token) { bankNote("Paste the setup token from SimpleFIN first.", true); renderBank(); return; }
+        state.bank.tokenDraft = "";  // keep unsent drafts in memory only; clear as soon as it is submitted
         state.bank.busy = true; bankNote(""); renderBank();
         const out = await bankPost("/api/connect", { token });
         state.bank.busy = false;
@@ -771,7 +816,9 @@
         el("p", { class: "bank-disconnect" },
           really ? el("span", { text: "Disconnect from SimpleFIN on this computer? " }) : null,
           really ? el("button", { class: "linklike", text: "Yes, disconnect", attrs: { type: "button" }, on: { click: async () => {
-            await bankPost("/api/disconnect", {}); state.bank.confirmDisconnect = false; state.bank.manage = false;
+            const out = await bankPost("/api/disconnect", {});
+            if (out.error) { bankNote(out.error, true); renderBank(); return; }
+            state.bank.confirmDisconnect = false; state.bank.manage = false;
             bankNote("Disconnected here. To revoke access completely, also remove the Finances app in SimpleFIN."); await load(); } } }) : null,
           really ? " " : null,
           el("button", { class: "linklike", text: really ? "No" : "Disconnect", attrs: { type: "button" },
@@ -1410,7 +1457,8 @@
     b.textContent = state.tables.has(t) ? (t === "calendar" ? "Calendar" : "Chart") : (t === "calendar" ? "List" : "Table");
     if (state.data) render();
   }));
-  let resizeTimer;
-  window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => state.data && render(), 150); });
+  // SVG viewBoxes and percentage-width bars already resize with CSS. Rebuilding the page here
+  // used to erase unsaved Settings fields and move keyboard focus away from the active input.
+  window.addEventListener("resize", window.Charts.hideTip);
   load();
 })();

@@ -140,5 +140,5 @@ def write_report(data: dict, path: Path, seen: dict | None = None) -> Path:
     if sources:
         out += ["", "## Sources for the cancel steps", ""] + [f"- {u}" for u in sources]
     os.makedirs(path.parent, exist_ok=True)
-    path.write_text("\n".join(out) + "\n")
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
     return path

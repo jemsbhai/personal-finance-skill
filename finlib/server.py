@@ -24,9 +24,15 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';
 
 def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, config_dir: Path | None = None):
     static_dir = static_dir.resolve()
+    if demo:
+        config_dir = None  # demo requests must never read or write the person's real configuration
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "Finances/1.0"
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(10)
 
         def log_message(self, fmt, *args):  # keep the terminal quiet
             pass
@@ -71,6 +77,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                                            if f.suffix.lower() in (".png", ".svg", ".jpg", ".jpeg", ".webp")) if (static_dir / "icons").is_dir() else []
                     return self._json(data)
             if path.startswith("/reports/") and path.endswith(".md"):
+                if demo:
+                    return self._send(404, b"Not found", "text/plain")
                 reports = (static_dir.parent / "reports").resolve()
                 doc = (reports / path[len("/reports/"):]).resolve()
                 if doc.is_relative_to(reports) and doc.is_file():
@@ -94,18 +102,39 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
             # The custom header makes browsers refuse cross-site requests to this server.
             if not self._local() or self.headers.get("X-Finances") != "1":
                 return self._send(403, b"Forbidden", "text/plain")
-            length = int(self.headers.get("Content-Length") or 0)
+            if self.headers.get("Transfer-Encoding"):
+                return self._json({"error": "unsupported request encoding"}, 400)
+            lengths = self.headers.get_all("Content-Length", [])
+            try:
+                if len(lengths) > 1:
+                    raise ValueError
+                length = int(lengths[0]) if lengths else 0
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                return self._json({"error": "bad content length"}, 400)
             if length > 100_000:
                 return self._send(413, b"Too large", "text/plain")
             try:
-                body = json.loads(self.rfile.read(length) or b"{}")
-            except json.JSONDecodeError:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    return self._json({"error": "incomplete request body"}, 400)
+                def invalid_constant(value):
+                    raise ValueError("non-finite number")
+                body = json.loads(raw or b"{}", parse_constant=invalid_constant)
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 return self._json({"error": "bad JSON"}, 400)
+            except TimeoutError:
+                return self._json({"error": "request body timed out"}, 408)
+            if not isinstance(body, dict):
+                return self._json({"error": "JSON body must be an object"}, 400)
             path = urlparse(self.path).path
             with closing(db.connect(db_path)) as conn:
                 if path == "/api/status":
-                    key, status = str(body.get("key", "")), body.get("status")
-                    if not key or status not in report.STATUSES:
+                    key, status = body.get("key", ""), body.get("status")
+                    note = body.get("note")
+                    if (not isinstance(key, str) or not 0 < len(key) <= 200 or status not in report.STATUSES
+                            or (note is not None and (not isinstance(note, str) or len(note) > 2000))):
                         return self._json({"error": "bad status"}, 400)
                     conn.execute(
                         "INSERT INTO recurring_status(stream_key, status, note, updated_at) VALUES(?, ?, ?, ?) "
@@ -115,8 +144,9 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     conn.commit()
                     return self._json({"ok": True})
                 if path == "/api/action":
-                    aid, status = str(body.get("id", "")), body.get("status")
-                    if not aid or status not in ("done", "later", "undo"):
+                    aid, status = body.get("id", ""), body.get("status")
+                    if (not isinstance(aid, str) or not 0 < len(aid) <= 200 or status not in ("done", "later", "undo")
+                            or not isinstance(body.get("title") or "", str)):
                         return self._json({"error": "bad action"}, 400)
                     if status == "undo":
                         conn.execute("DELETE FROM action_status WHERE id = ?", (aid,))
@@ -125,9 +155,15 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                         until = (today + timedelta(days=1)).isoformat() if status == "later" else None
                         info = {"title": str(body.get("title") or "")[:200]}
                         t = body.get("transfer")
-                        if status == "done" and isinstance(t, dict) and t.get("from") and t.get("to"):
-                            info.update({"type": "transfer", "from": str(t["from"]), "to": str(t["to"]),
-                                         "amount_cents": int(t.get("amount_cents") or 0), "date": today.isoformat()})
+                        if status == "done" and t is not None:
+                            known = {r["id"] for r in conn.execute("SELECT id FROM accounts")}
+                            if (not isinstance(t, dict) or not isinstance(t.get("from"), str)
+                                    or not isinstance(t.get("to"), str) or t["from"] not in known or t["to"] not in known
+                                    or t["from"] == t["to"] or type(t.get("amount_cents")) is not int
+                                    or not 0 < t["amount_cents"] < 1_000_000_000):
+                                return self._json({"error": "bad transfer"}, 400)
+                            info.update({"type": "transfer", "from": t["from"], "to": t["to"],
+                                         "amount_cents": t["amount_cents"], "date": today.isoformat()})
                         data = json.dumps(info)
                         conn.execute(
                             "INSERT INTO action_status(id, status, until, data, updated_at) VALUES(?, ?, ?, ?, ?) "
@@ -142,10 +178,12 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                     data_dir = db_path.parent
                     try:
                         if path == "/api/connect":
-                            return self._json({"ok": True, **simplefin.connect(data_dir, config_dir, str(body.get("token") or ""))})
+                            if not isinstance(body.get("token"), str):
+                                return self._json({"error": "bad setup token"}, 400)
+                            return self._json({"ok": True, **simplefin.connect(data_dir, config_dir, body["token"])})
                         if path == "/api/match":
                             choices = body.get("choices")
-                            if not isinstance(choices, dict):
+                            if not isinstance(choices, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in choices.items()):
                                 return self._json({"error": "Nothing to save."}, 400)
                             simplefin.set_matches(config_dir, {str(k): str(v) for k, v in choices.items()})
                             db.set_meta(conn, "simplefin_matches_changed", "1")   # lets the next sync run right away
@@ -156,6 +194,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                             return self._json({"ok": True})
                         if not simplefin.is_connected(data_dir):
                             return self._json({"error": "Not connected to SimpleFIN yet."}, 400)
+                        if any(key in body and type(body[key]) is not bool for key in ("force", "auto")):
+                            return self._json({"error": "sync options must be true or false"}, 400)
                         if not _SYNC_LOCK.acquire(blocking=False):
                             return self._json({"ok": True, "skipped": True, "reason": "A sync is already running."})
                         try:
@@ -168,7 +208,7 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                 if path == "/api/balances":
                     incoming = body.get("accounts")
                     known = {r["id"] for r in conn.execute("SELECT id FROM accounts")}
-                    ok = config_dir is not None and isinstance(incoming, dict) and incoming and all(
+                    ok = not demo and config_dir is not None and isinstance(incoming, dict) and incoming and all(
                         k in known and isinstance(v, (int, float)) and not isinstance(v, bool) and -1e7 < v < 1e7
                         for k, v in incoming.items())
                     if not ok:
@@ -214,8 +254,8 @@ def make_handler(db_path: Path, rules_path: Path, static_dir: Path, demo: bool, 
                         return self._json({"error": str(e)}, 400)
                     return self._json({"ok": True, "limits": saved})
                 if path == "/api/category":
-                    key, category = str(body.get("merchant_key", "")), body.get("category")
-                    if not key or category not in CATEGORY_GROUPS:
+                    key, category = body.get("merchant_key", ""), body.get("category")
+                    if not isinstance(key, str) or not 0 < len(key) <= 200 or not isinstance(category, str) or category not in CATEGORY_GROUPS:
                         return self._json({"error": "bad category"}, 400)
                     conn.execute(
                         "INSERT INTO merchant_rules(merchant_key, category, updated_at) VALUES(?, ?, ?) "
