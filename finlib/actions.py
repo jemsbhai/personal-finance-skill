@@ -102,6 +102,7 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
 
     # ------------------------------------------------------------------ now
     # A bank account is about to go below zero: how much to move, from where, by when.
+    reserved_sources: dict[str, int] = defaultdict(int)
     for sf in h["bills"]["shortfalls"]:
         acct = sf["account_id"]
         mine = [e for e in events if e["account_id"] == acct and e.get("balance_after_cents") is not None and not e.get("in_balance")]
@@ -126,11 +127,24 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
             earlier = [e for e in evs if _d(e["date"]) < due]
             level = earlier[-1]["balance_after_cents"] if earlier else bal_now[k]
             payday = next((_d(e["date"]) for e in evs if e["kind"] == "pay" and not e.get("in_balance") and _d(e["date"]) > due), None)
-            return min([level] + [e["balance_after_cents"] for e in evs if _d(e["date"]) >= due and (payday is None or _d(e["date"]) < payday)])
+            scheduled_low = min([level] + [e["balance_after_cents"] for e in evs if _d(e["date"]) >= due
+                                           and (payday is None or _d(e["date"]) < payday)])
+            projected = (((h.get("projection") or {}).get("views") or {}).get(k) or {}).get("days", [])
+            projected_lows = [d["expected_cents"] for d in projected if _d(d["date"]) >= due
+                              and (payday is None or _d(d["date"]) < payday)]
+            low = min([scheduled_low] + projected_lows)
+            unallocated = sum(e.get("reserve_cents", 0) for e in events if not e.get("pay_from")
+                              and (payday is None or _d(e["date"]) < payday))
+            if not projected_lows:
+                unallocated += sum(e.get("reserve_cents", 0) for e in events if e.get("pay_from") == k
+                                   and (payday is None or _d(e["date"]) < payday))
+            return low - reserved_sources[k] - unallocated
 
         source = max(sources, key=spare) if sources else None
         if source and spare(source) < amount:
             source = None                     # nobody can spare it: say so instead of pointing at an account that would then go short
+        if source:
+            reserved_sources[source] += amount
         add(f"transfer:{acct}:{first_bad.isoformat()}", "now", "critical",
             to(f"transfer {money(amount)} to your {label(acct)} account" + (" today" if due <= today else f" by {nice(due)}")),
             f"Your {short_bill(first_neg['name'])} payment of {money(-first_neg['amount_cents'], True)} comes out {nice(first_bad)}, "
@@ -154,13 +168,19 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
                 kind="payment", due=today, link=link_for(acct), order=20)
             continue
         auto, minimum = c.get("autopay_cents") or 0, c.get("minimum_cents") or 0
-        if c.get("due_date") and minimum and auto < minimum:
+        if c.get("due_date") and minimum and auto < minimum and not c.get("minimum_paid"):
             due = _d(c["due_date"])
-            if today <= due <= today + timedelta(days=14):
+            if due < today:
+                add(f"minimum:{acct}:{due.isoformat()}", "now", "critical",
+                    to(f"confirm your {label(acct)} minimum payment from {nice(due)}"),
+                    f"The {money(minimum, True)} minimum deadline has passed, and payment is unconfirmed. "
+                    "Check the card's payment history. The uncovered amount stays reserved until you confirm it was paid; this is not proof that it is unpaid.",
+                    kind="payment", due=today, link=link_for(acct), order=25)
+            elif due <= today + timedelta(days=14):
                 add(f"minimum:{acct}:{due.isoformat()}", "now", "critical",
                     to(f"pay {money(minimum - auto, True)} more on your {label(acct)} by {nice(due)}"),
                     f"Autopay sends {money(auto, True)}, but the minimum due is {money(minimum, True)}. "
-                    "Coming up short means a late fee and a late mark on your credit.",
+                    "An insufficient payment may cause a late fee. Credit reporting generally follows a longer delinquency, often 30 days.",
                     kind="payment", due=due, link=link_for(acct), order=30)
         if "No autopay" in flags:   # nothing pays this card unless you remember to
             fees = next((t for t in flags if "late fee" in t), "")
@@ -220,14 +240,15 @@ def build(h: dict, accounts: dict[str, dict], nick: dict[str, str], balances: di
             add("refi:nfcc", "interest", "serious", to("book a free call with a nonprofit credit counselor"),
                 f"A certified NFCC counselor reviews your whole picture for free and can set up one payment at lower rates, often single digits. "
                 f"At 8%, {money(debt)} over 5 years is about {money(pay8)} a month and {money(int8)} in total interest; today interest alone is about {money(interest_now)} a month. "
-                "No credit check. Cards in the plan are usually closed while you pay it off.",
+                "Ask whether any credit check is a soft inquiry. Cards in the plan are usually closed while you pay it off.",
                 link={"label": "Open NFCC", "url": "https://www.nfcc.org/"}, order=20)
-        pay_lo, int_lo = loan(debt, 11.84, 36)
-        pay_hi, int_hi = loan(debt, 28.21, 36)
+        pay_lo, int_lo = loan(debt, 10.0, 36)
+        pay_hi, int_hi = loan(debt, 25.0, 36)
         add("refi:prequal", "interest", "serious", to("check your real consolidation-loan rate with a soft pull"),
-            f"Prequalifying doesn't affect your credit and shows the rate you'd actually get. It only helps if that rate is well under your {wapr:.0f}% average. "
-            f"For {money(debt)} over 3 years: about {money(pay_lo)} a month and {money(int_lo)} interest at 11.8% (the 2026 average for very good credit), "
-            f"or {money(pay_hi)} a month and {money(int_hi)} interest at 28.2% (the average for fair credit). Only accepting an offer adds a hard inquiry.",
+            f"Confirm the lender uses a soft inquiry before prequalifying. An estimate is not a final offer; compare the final rate and fees with your {wapr:.0f}% average. "
+            f"Illustrations, not market quotes: {money(debt)} over 3 years costs about {money(pay_lo)} a month and {money(int_lo)} interest at 10%, "
+            f"or {money(pay_hi)} a month and {money(int_hi)} interest at 25%, before fees. Applying for a loan can cause a hard inquiry before you accept an offer.",
+            detail="CFPB: https://www.consumerfinance.gov/ask-cfpb/when-will-a-lender-run-a-credit-check-or-obtain-a-copy-of-my-credit-report-en-322/",
             link={"label": "Open the comparison", "url": RESEARCH}, order=30)
         top = sorted((c for c in owing if (c["apr"] or 0) >= 28), key=lambda c: -c["apr"])[:2]
         if top:

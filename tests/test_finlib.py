@@ -111,10 +111,10 @@ class EndToEnd(unittest.TestCase):
 
     def test_waste_flags(self):
         w = self.data["waste"]
-        self.assertIn("netflix", w["price_increases"])
-        self.assertIn("spotify", w["two_accounts"])
+        self.assertIn("netflix", [key.split("|")[0] for key in w["price_increases"]])
+        self.assertIn("spotify", [key.split("|")[0] for key in w["two_accounts"]])
         self.assertEqual(w["double_charges"][0]["name"], "Hulu")
-        self.assertIn("adobe", w["possible"])
+        self.assertIn("adobe", [key.split("|")[0] for key in w["possible"]])
 
     def test_all_bills_matched(self):
         self.assertTrue(all(b["streams"] for b in self.data["bills"]), self.data["bills"])
@@ -609,7 +609,7 @@ class BalanceForecast(unittest.TestCase):
         txns = self.mondays() + [self.txn("2026-10-13", 100000, kind="income", category="Income", merchant="Zelle")]
         model = forecast.learn(txns, self.ACCOUNTS, [], self.OWN, None, self.TODAY)
         m = model["accounts"]["chk"]
-        self.assertEqual((model["from"], model["to"]), (date(2026, 9, 1), date(2026, 11, 30)))   # 13 full weeks ending at the newest row
+        self.assertEqual((model["from"], model["to"]), (date(2026, 9, 7), date(2026, 11, 30)))   # do not invent history before the first row
         self.assertEqual(m["by_weekday"], [10000, 0, 0, 0, 0, 0, 0])                              # Monday is day 0
         self.assertEqual((m["inflow_per_day_cents"], m["in_total_cents"], m["in_weeks"]), (0, 100000, 1))
         weekly = self.mondays() + [self.txn((date(2026, 11, 27) - health.timedelta(days=7 * w)).isoformat(), 7000, kind="income",
@@ -644,8 +644,9 @@ class BalanceForecast(unittest.TestCase):
 
     def test_the_habit_numbers_follow_the_transactions(self):
         steady = forecast.habits(forecast.learn(self.mondays(), self.ACCOUNTS, [], self.OWN, None, self.TODAY))
-        self.assertEqual((steady["weeks_learned"], [w["cents"] for w in steady["weeks"]]), (13, [10000] * 13))
-        self.assertEqual((steady["usual_cents"], steady["recent_cents"], steady["before_cents"]), (round(130000 / 91), round(20000 / 14), round(20000 / 14)))
+        self.assertEqual((steady["weeks_learned"], [w["cents"] for w in steady["weeks"]]), (12, [10000] * 13))
+        self.assertEqual(steady["observed_days"], 85)
+        self.assertEqual((steady["usual_cents"], steady["recent_cents"], steady["before_cents"]), (round(130000 / 85), round(20000 / 14), round(20000 / 14)))
         self.assertEqual((steady["quiet_days"], steady["quiet_of"], steady["top"]), (25, 30, [{"name": "Shop", "cents": 130000}]))
         # two heavy Mondays a month ago, lighter since: the last two weeks read lower than the two before them
         better = self.mondays() + [self.txn("2026-11-09", -30000), self.txn("2026-11-16", -30000)]

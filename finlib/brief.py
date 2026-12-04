@@ -142,13 +142,14 @@ def render(data: dict, sync: dict, new: list[dict], seen_at: str | None, today: 
     # ---- available to spend, by pay period
     spend = h.get("spend") or {"periods": []}
     if spend["periods"]:
-        out += ["", "== AVAILABLE TO SPEND (what is left after everything scheduled) =="]
+        out += ["", "== AVAILABLE TO SPEND (after scheduled withdrawals and unconfirmed payment reserves) =="]
         for p in spend["periods"]:
             span = f"{'Now' if p['current'] else day(p['from'], today)} to {day(p['last_day'], today)} ({p['days']} days)"
             start = f"{money(p['starts_with_cents'])} in the accounts" if p["current"] else f"{money(p['in_cents'])} coming in"
             if p["current"] and p["in_cents"]:
                 start += f" plus {money(p['in_cents'])} coming in"
-            line = f"{span}: {start}, {money(p['out_cents'])} scheduled out, so {money(p['available_cents'])} available"
+            reserve = f", {money(p['reserved_cents'])} reserved for unconfirmed minimum payments" if p.get("reserved_cents") else ""
+            line = f"{span}: {start}, {money(p['out_cents'])} scheduled out{reserve}, so {money(p['available_cents'])} available"
             line += f" (about {money(p['per_day_cents'])} a day)." if p["available_cents"] > 0 else " (nothing left for everyday spending)."
             if p.get("usual_cents"):
                 line += f" Usual everyday spending over those days: about {money(p['usual_cents'])}."
