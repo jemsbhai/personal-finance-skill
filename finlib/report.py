@@ -123,6 +123,7 @@ def build(conn, demo: bool = False, config_dir: Path | None = None) -> dict:
         money_health["nicknames"] = nick
         money_health["first_name"] = first_name
         warnings = config.balance_warnings(balances, acct_rows, datetime.now())
+        warnings += list(balances.get("remap_warnings", {}).values())
         configured_cards = {c["account_id"] for c in cards_cfg}
         warnings += [f"{a['name']}: card settings are missing; debt and payment estimates are incomplete."
                      for a in acct_rows if a["type"] == "credit" and a["id"] not in configured_cards]

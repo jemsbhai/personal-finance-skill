@@ -78,7 +78,7 @@ def validate(filename: str, value) -> None:
                 for k in ("balance", "credit_line", "minimum_due", "purchase_apr", "autopay_amount"):
                     if row.get(k) is not None:
                         number(row[k], field + "." + k, k != "balance")
-                for k in ("due_date", "autopay_date", "as_of", "minimum_paid_for"):
+                for k in ("due_date", "autopay_date", "as_of", "minimum_paid_for", "minimum_payment_cleared_for"):
                     stamp(row.get(k), field + "." + k)
                 for k in ("minimum_payment_cleared_at", "balance_as_of_time"):
                     stamp(row.get(k), field + "." + k, True)
@@ -94,6 +94,10 @@ def validate(filename: str, value) -> None:
                     number(amount, key + "." + account)
         stamp(value.get("as_of"), "as_of")
         stamp(value.get("as_of_time"), "as_of_time", True)
+        if "remap_warnings" in value:
+            require(isinstance(value["remap_warnings"], dict), "remap_warnings", "an object")
+            for account, warning in value["remap_warnings"].items():
+                require(isinstance(warning, str), "remap_warnings." + account, "a string")
         if "as_of_by_account" in value:
             require(isinstance(value["as_of_by_account"], dict), "as_of_by_account", "an object")
             for account, timestamp in value["as_of_by_account"].items():

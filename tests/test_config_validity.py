@@ -96,7 +96,8 @@ class ConfigurationValidity(unittest.TestCase):
                    "posted": {"bank": 100, "other": 950},
                    "pending": [{"account_id": "bank", "amount_cents": -100, "date": None},
                                {"account_id": "other", "amount_cents": -5000, "date": None}],
-                   "source_by_account": {"other": {"source": "SimpleFIN", "identity": "synthetic"}}})
+                   "source_by_account": {"other": {"source": "SimpleFIN", "identity": "synthetic"}},
+                   "remap_warnings": {"bank": "Reconfirm checking", "other": "Reconfirm other"}})
         status, result = self.request("/api/balances", {"accounts": {"bank": 200}})
         self.assertEqual(status, 200, result)
         balances = config.load_json(self.cfg / "balances.json", {})
@@ -105,6 +106,7 @@ class ConfigurationValidity(unittest.TestCase):
         self.assertEqual([p["account_id"] for p in balances["pending"]], ["other"])
         self.assertEqual(balances["source_by_account"]["bank"], {"source": "you"})
         self.assertEqual(balances["source_by_account"]["other"]["identity"], "synthetic")
+        self.assertEqual(balances["remap_warnings"], {"other": "Reconfirm other"})
 
     def test_missing_optional_file_is_different_from_bad_existing_file(self):
         self.assertEqual(health.load_json(self.cfg / "profile.json", {}), {})
@@ -128,6 +130,8 @@ class ConfigurationValidity(unittest.TestCase):
                     ('{"accounts": {"bank": 20}, "as_of": "2026-02-31"}', "balances.json"),
                     ('{"cards": [{"account_id": "card", "minimum_due": -1}]}', "cards.json")]
         examples += [('{"accounts": {}, "pending": [null]}', "balances.json"),
+                     ('{"accounts": {}, "remap_warnings": []}', "balances.json"),
+                     ('{"cards": [{"account_id": "card", "minimum_payment_cleared_for": "yesterday"}]}', "cards.json"),
                      ('{"accounts": {}, "invested": {"broker": {"cash": "bad"}}}', "balances.json"),
                      ('{"cards": [{"account_id": "card", "pay_from": {}}]}', "cards.json"),
                      ('{"accounts": []}', "simplefin_map.json"),
@@ -159,6 +163,15 @@ class ConfigurationValidity(unittest.TestCase):
         data = report.build(self.conn, config_dir=self.cfg)
         self.assertTrue(any("card settings are missing" in x for x in data["health"]["data_quality"]["warnings"]))
         self.assertNotEqual(data["health"]["headline"], "Afloat")
+
+    def test_mapping_warning_remains_visible_without_a_live_connection(self):
+        self.write("balances.json", {"accounts": {"bank": 500}, "as_of": "2026-12-03",
+                   "remap_warnings": {"bank": "Checking balance needs reconfirmation after remapping."}})
+        data = report.build(self.conn, config_dir=self.cfg)
+        self.assertIn("Checking balance needs reconfirmation after remapping.",
+                      data["health"]["data_quality"]["warnings"])
+        text = brief.render(data, {"connected": False}, [], None, date(2026, 12, 3), datetime(2026, 12, 3, 9))
+        self.assertIn("reconfirmation after remapping", text)
 
     def test_partial_sync_preserves_old_account_dates_and_pending(self):
         self.write("accounts.json", {"accounts": self.accounts + [{"id": "other", "name": "Other", "type": "bank"}]})
